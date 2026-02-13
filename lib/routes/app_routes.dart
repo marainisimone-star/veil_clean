@@ -18,6 +18,7 @@
   static const String vetrine = '/vetrine';
   static const String vetrinaDetail = '/vetrina_detail';
   static const String vetrinaCreate = '/vetrina_create';
+  static const String vetrinaEdit = '/vetrina_edit';
 
   // Hub
   static const String hub = '/hub';

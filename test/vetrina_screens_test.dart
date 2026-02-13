@@ -73,6 +73,7 @@ void main() {
             vetrinaId: 'v1',
             repository: repo,
             showBottomNav: false,
+            previewBeforePostOverride: false,
           ),
         ),
       );
@@ -85,6 +86,7 @@ void main() {
       expect(find.text('Hello from fake repo'), findsOneWidget);
 
       await tester.enterText(find.byType(TextField).last, 'new message');
+      await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Send'));
       await tester.tap(find.widgetWithText(ElevatedButton, 'Send'));
       await tester.pump();
 
@@ -115,6 +117,7 @@ void main() {
             vetrinaId: 'missing',
             repository: repo,
             showBottomNav: false,
+            previewBeforePostOverride: false,
           ),
         ),
       );
@@ -124,7 +127,7 @@ void main() {
       expect(find.text('Showcase not found.'), findsOneWidget);
     });
 
-    testWidgets('VetrinaDetailScreen shows warned snackbar', (tester) async {
+    testWidgets('VetrinaDetailScreen shows warned dialog with suggestion', (tester) async {
       _setLargeSurface(tester);
       final repo = FakeVetrinaRepository(addMessageResult: 'warned');
 
@@ -134,6 +137,7 @@ void main() {
             vetrinaId: 'v1',
             repository: repo,
             showBottomNav: false,
+            previewBeforePostOverride: false,
           ),
         ),
       );
@@ -141,10 +145,18 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       await tester.enterText(find.byType(TextField).last, 'warn me');
+      await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Send'));
       await tester.tap(find.widgetWithText(ElevatedButton, 'Send'));
-      await tester.pump();
+      await tester.pumpAndSettle();
 
-      expect(find.text('Warning: stay civil.'), findsOneWidget);
+      expect(
+        find.text('Message blocked by moderation'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('This message was not posted because it does not follow showcase rules.'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('VetrinaDetailScreen shows restricted snackbar', (tester) async {
@@ -157,6 +169,7 @@ void main() {
             vetrinaId: 'v1',
             repository: repo,
             showBottomNav: false,
+            previewBeforePostOverride: false,
           ),
         ),
       );
@@ -164,6 +177,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       await tester.enterText(find.byType(TextField).last, 'blocked');
+      await tester.ensureVisible(find.widgetWithText(ElevatedButton, 'Send'));
       await tester.tap(find.widgetWithText(ElevatedButton, 'Send'));
       await tester.pump();
 

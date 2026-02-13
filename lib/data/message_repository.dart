@@ -36,7 +36,9 @@ class MessageRepository {
   String _keySeeded(String conversationId) => 'seeded_$conversationId';
   String _keyCoverHistory(String conversationId) =>
       'cover_history_$conversationId';
+  static const String _kGlobalCoverHistory = 'cover_history_global_v1';
   static const int _coverHistoryMax = 24;
+  static const int _globalCoverHistoryMax = 200;
 
   // ---------------- PUBLIC API ----------------
 
@@ -56,6 +58,7 @@ class MessageRepository {
     required bool isMe,
     AttachmentRef? attachmentRef,
     bool? hiddenOverride,
+    String? coverOverride,
   }) async {
     final now = DateTime.now();
     final msgId = _newId();
@@ -77,16 +80,21 @@ class MessageRepository {
       mode = MessageContentMode.plain;
       realPack = null;
     } else {
-      final style = await _getCoverStyle(conversationId);
-      cover = await _coverForOutgoing(
-        real: text,
-        conversationId: conversationId,
-        style: style,
-        recent: recent,
-        coverHistory: coverHistory,
-        conversation: conv,
-        contact: contact,
-      );
+      final forcedCover = (coverOverride ?? '').trim();
+      if (forcedCover.isNotEmpty) {
+        cover = forcedCover;
+      } else {
+        final style = await _getCoverStyle(conversationId);
+        cover = await _coverForOutgoing(
+          real: text,
+          conversationId: conversationId,
+          style: style,
+          recent: recent,
+          coverHistory: coverHistory,
+          conversation: conv,
+          contact: contact,
+        );
+      }
       if (cover.trim().isEmpty) cover = 'Ok.';
 
       final payloadText = text.trim().isEmpty ? ' ' : text;
@@ -143,8 +151,7 @@ class MessageRepository {
           kIsWeb ||
           Platform.isAndroid ||
           Platform.isIOS ||
-          Platform.isMacOS ||
-          Platform.isWindows;
+          Platform.isMacOS;
       if (firebaseSupported) {
         final uid = FirebaseAuth.instance.currentUser?.uid;
         if (uid != null) {
@@ -283,6 +290,37 @@ class MessageRepository {
       when: now,
       unreadCount: currentUnread + 1,
     );
+  }
+
+  Future<bool> isConversationCovertMode(String conversationId) {
+    return _isConversationCovert(conversationId);
+  }
+
+  Future<String?> previewOutgoingCover({
+    required String conversationId,
+    required String realText,
+  }) async {
+    final clean = realText.trim();
+    if (clean.isEmpty) return null;
+    final isCovert = await _isConversationCovert(conversationId);
+    if (!isCovert) return null;
+    final conv = await _convs.getById(conversationId);
+    final recent = await _load(conversationId);
+    final coverHistory = await _loadCoverHistory(conversationId);
+    final contact = await _contactForConversation(conv);
+    final style = await _getCoverStyle(conversationId);
+    final preview = await _coverForOutgoing(
+      real: clean,
+      conversationId: conversationId,
+      style: style,
+      recent: recent,
+      coverHistory: coverHistory,
+      conversation: conv,
+      contact: contact,
+    );
+    final out = preview.trim();
+    if (out.isEmpty) return 'Ok.';
+    return out;
   }
 
   Future<String?> revealRealText(Message m) async {
@@ -555,6 +593,7 @@ class MessageRepository {
     required Contact? contact,
     required bool outgoing,
   }) async {
+    final globalHistory = await _loadGlobalCoverHistory();
     final recentCovers = recent
         .map((m) => m.coverText.trim())
         .where((s) => s.isNotEmpty)
@@ -610,7 +649,7 @@ class MessageRepository {
       final idx = (baseSeed + i) % templates.length;
       final candidate = templates[idx].trim();
       if (candidate.isEmpty) continue;
-      if (!_isRecentDuplicate(candidate, recentCovers, coverHistory)) {
+      if (!_isRecentDuplicate(candidate, recentCovers, coverHistory, globalHistory)) {
         return candidate;
       }
     }
@@ -679,6 +718,7 @@ class MessageRepository {
     String candidate,
     List<String> recentCovers,
     List<String> coverHistory,
+    List<String> globalHistory,
   ) {
     final c = _normalizeCover(candidate);
     final tail = recentCovers.reversed.take(6);
@@ -689,9 +729,14 @@ class MessageRepository {
     for (final r in histTail) {
       if (_normalizeCover(r) == c) return true;
     }
+    final globalTail = globalHistory.reversed.take(24);
+    for (final r in globalTail) {
+      if (_normalizeCover(r) == c) return true;
+    }
     final nearTail = [
       ...recentCovers.reversed.take(3),
       ...coverHistory.reversed.take(3),
+      ...globalHistory.reversed.take(4),
     ];
     for (final r in nearTail) {
       if (_isTooSimilar(candidate, r)) return true;
@@ -862,6 +907,33 @@ class MessageRepository {
     }
     await LocalStorage.setString(
         _keyCoverHistory(conversationId), jsonEncode(next));
+    await _rememberGlobalCover(text);
+  }
+
+  Future<List<String>> _loadGlobalCoverHistory() async {
+    final raw = LocalStorage.getString(_kGlobalCoverHistory) ?? '';
+    if (raw.trim().isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! List) return const [];
+      return decoded
+          .map((e) => e.toString().trim())
+          .where((s) => s.isNotEmpty)
+          .toList(growable: false);
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  Future<void> _rememberGlobalCover(String cover) async {
+    final text = cover.trim();
+    if (text.isEmpty) return;
+    final current = await _loadGlobalCoverHistory();
+    final next = [...current, text];
+    while (next.length > _globalCoverHistoryMax) {
+      next.removeAt(0);
+    }
+    await LocalStorage.setString(_kGlobalCoverHistory, jsonEncode(next));
   }
 
   int _hash(String s) {

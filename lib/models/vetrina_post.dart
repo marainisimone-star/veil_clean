@@ -5,6 +5,7 @@ class VetrinaPost {
     required this.label,
     required this.status,
     required this.createdAt,
+    this.sortIndex,
     this.text,
     this.url,
     this.localPath,
@@ -16,6 +17,7 @@ class VetrinaPost {
   final String label;
   final String status; // pending_upload | published
   final DateTime createdAt;
+  final int? sortIndex;
   final String? text;
   final String? url;
   final String? localPath;
@@ -28,6 +30,7 @@ class VetrinaPost {
       label: (map['label'] ?? '').toString(),
       status: (map['status'] ?? 'pending_upload').toString(),
       createdAt: _asDate(map['createdAt']),
+      sortIndex: _asInt(map['sortIndex']),
       text: map['text']?.toString(),
       url: map['url']?.toString(),
       localPath: map['localPath']?.toString(),
@@ -41,6 +44,7 @@ class VetrinaPost {
       'label': label,
       'status': status,
       'createdAt': createdAt.millisecondsSinceEpoch,
+      'sortIndex': sortIndex,
       'text': text,
       'url': url,
       'localPath': localPath,
@@ -55,5 +59,11 @@ class VetrinaPost {
     final parsed = int.tryParse(v.toString());
     if (parsed != null) return DateTime.fromMillisecondsSinceEpoch(parsed);
     return DateTime.now();
+  }
+
+  static int? _asInt(dynamic v) {
+    if (v == null) return null;
+    if (v is int) return v;
+    return int.tryParse(v.toString());
   }
 }

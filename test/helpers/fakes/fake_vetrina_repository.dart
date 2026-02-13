@@ -33,6 +33,11 @@ class FakeVetrinaRepository implements VetrinaRepositoryBase {
   }
 
   @override
+  Future<String?> suggestCivilRewrite({required String text}) async {
+    return 'I disagree, but let us keep this discussion civil and focused on facts.';
+  }
+
+  @override
   Future<bool> deleteVetrina(String vetrinaId) async => true;
 
   @override
@@ -43,6 +48,20 @@ class FakeVetrinaRepository implements VetrinaRepositoryBase {
 
   @override
   Future<bool> promote(String vetrinaId) async => true;
+
+  @override
+  Future<bool> updateVetrina({
+    required String vetrinaId,
+    required String title,
+    required List<String> tags,
+    required String theme,
+    String? coverTone,
+    String? coverUrl,
+    List<String> guidelines = const [],
+    Map<String, bool> ruleOptions = const {},
+  }) async {
+    return true;
+  }
 
   @override
   Future<void> requestAccess(String vetrinaId) async {

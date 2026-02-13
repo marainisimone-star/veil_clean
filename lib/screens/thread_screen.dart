@@ -96,6 +96,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
   AttachmentRef? _pendingAttachment;
   bool _sendHiddenNext = false;
+  bool _sendingComposer = false;
 
   Timer? _scrollDebounce;
   String? _ownerName;
@@ -337,8 +338,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   Future<void> _subscribeRemote() async {
     final firebaseSupported = Platform.isAndroid ||
         Platform.isIOS ||
-        Platform.isMacOS ||
-        Platform.isWindows;
+        Platform.isMacOS;
     if (!firebaseSupported) return;
 
     await FirebaseBackend.I.init();
@@ -1072,26 +1072,57 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   }
 
   Future<void> _send() async {
+    if (_sendingComposer) return;
     final text = _composerCtrl.text.trim();
     final att = _pendingAttachment;
 
     if (text.isEmpty && att == null) return;
 
-    _composerCtrl.clear();
-    setState(() => _pendingAttachment = null);
+    String? coverOverride;
+    if (text.isNotEmpty) {
+      final isCovert = await _repo.isConversationCovertMode(widget.conversation.id);
+      if (isCovert) {
+        final preview = await _repo.previewOutgoingCover(
+          conversationId: widget.conversation.id,
+          realText: text,
+        );
+        if (!mounted) return;
+        if (preview != null && preview.trim().isNotEmpty) {
+          final confirmed = await _confirmDisplayedPreview(
+            originalText: text,
+            suggestedDisplayedText: preview,
+          );
+          if (!mounted) return;
+          if (confirmed == null) {
+            return;
+          }
+          coverOverride = confirmed.trim().isEmpty ? preview.trim() : confirmed.trim();
+        }
+      }
+    }
+
     final hiddenOverride = _sendHiddenNext;
-    _sendHiddenNext = false;
+
+    setState(() {
+      _sendingComposer = true;
+    });
+    _composerCtrl.clear();
+    setState(() {
+      _pendingAttachment = null;
+      _sendHiddenNext = false;
+    });
     await DraftStore.I.clearDraft(conversationId: widget.conversation.id);
 
-    await _repo.sendMessage(
-      conversationId: widget.conversation.id,
-      text: text,
-      isMe: true,
-      attachmentRef: att,
-      hiddenOverride: hiddenOverride,
-    );
-
     try {
+      await _repo.sendMessage(
+        conversationId: widget.conversation.id,
+        text: text,
+        isMe: true,
+        attachmentRef: att,
+        hiddenOverride: hiddenOverride,
+        coverOverride: coverOverride,
+      );
+
       final latest = await _repo.getMessages(widget.conversation.id);
       if (latest.isNotEmpty) {
         final last = latest.last;
@@ -1104,7 +1135,71 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
           when: DateTime.now(),
         );
       }
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (mounted) {
+        setState(() {
+          _sendingComposer = false;
+        });
+      }
+    }
+  }
+
+  Future<String?> _confirmDisplayedPreview({
+    required String originalText,
+    required String suggestedDisplayedText,
+  }) async {
+    final ctrl = TextEditingController(text: suggestedDisplayedText);
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (dctx) {
+          return AlertDialog(
+            title: const Text('Displayed text preview'),
+            content: SizedBox(
+              width: 460,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'This is the innocuous text that will be displayed in chat.',
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Original message: $originalText',
+                    style: const TextStyle(fontSize: 12),
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: ctrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: 'Displayed text',
+                      hintText: 'Edit before sending',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dctx, null),
+                child: const Text('Cancel'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dctx, ctrl.text.trim()),
+                child: const Text('Send'),
+              ),
+            ],
+          );
+        },
+      );
+    } finally {
+      ctrl.dispose();
+    }
   }
   void _scheduleScrollToBottom() {
     _scrollDebounce?.cancel();
@@ -2371,7 +2466,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
               ),
               IconButton(
                 tooltip: 'Send',
-                onPressed: _send,
+                onPressed: _sendingComposer ? null : _send,
                 icon: Icon(Icons.send, color: muted),
               ),
             ],

@@ -11,7 +11,18 @@ abstract class VetrinaRepositoryBase {
     required String vetrinaId,
     required String text,
   });
+  Future<String?> suggestCivilRewrite({required String text});
   Future<bool> promote(String vetrinaId);
   Future<bool> deleteVetrina(String vetrinaId);
+  Future<bool> updateVetrina({
+    required String vetrinaId,
+    required String title,
+    required List<String> tags,
+    required String theme,
+    String? coverTone,
+    String? coverUrl,
+    List<String> guidelines = const [],
+    Map<String, bool> ruleOptions = const {},
+  });
   Future<void> requestAccess(String vetrinaId);
 }

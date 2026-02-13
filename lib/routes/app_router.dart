@@ -16,6 +16,7 @@ import '../screens/home_hub_screen.dart';
 import '../screens/vetrina_feed_screen.dart';
 import '../screens/vetrina_detail_screen.dart';
 import '../screens/vetrina_create_screen.dart';
+import '../screens/vetrina_edit_screen.dart';
 import '../screens/backup_status_screen.dart';
 import '../security/panic_lock_screen.dart';
 import '../security/panic_controller.dart';
@@ -85,6 +86,16 @@ class AppRouter {
 
       case AppRoutes.vetrinaCreate:
         return MaterialPageRoute(builder: (_) => const VetrinaCreateScreen(), settings: settings);
+
+      case AppRoutes.vetrinaEdit:
+        final arg = settings.arguments;
+        if (arg is Vetrina) {
+          return MaterialPageRoute(
+            builder: (_) => VetrinaEditScreen(vetrina: arg),
+            settings: settings,
+          );
+        }
+        return MaterialPageRoute(builder: (_) => const VetrinaFeedScreen(), settings: settings);
 
       case AppRoutes.hub:
         return MaterialPageRoute(builder: (_) => const HomeHubScreen(), settings: settings);
