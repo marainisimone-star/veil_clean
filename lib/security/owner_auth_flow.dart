@@ -11,17 +11,15 @@ class OwnerAuthFlow {
   static Future<bool> ensureOwnerSessionUnlocked(BuildContext context) async {
     if (SecureGate.isPanicActive) return false;
 
-    final supported = await BiometricAuthService.isSupported();
-    final hasBio = supported && await BiometricAuthService.hasAvailableBiometrics();
+    final canPrompt = await BiometricAuthService.canPromptDeviceAuth();
 
     SecureGate.beginOwnerAuth();
     try {
       bool ok = false;
-      if (hasBio) {
-        ok = await BiometricAuthService.authenticate(reason: 'Unlock');
+      if (canPrompt) {
+        ok = await BiometricAuthService.authenticateWithRetry(reason: 'Unlock');
       } else {
-        // No biometrics available (e.g., Android emulator) -> allow PIN flow
-        ok = true;
+        ok = false;
       }
       if (!ok) {
         await AuditLogService.I.log('owner_auth', status: 'failed');
@@ -39,16 +37,15 @@ class OwnerAuthFlow {
   /// Panic recovery: allow owner-auth even if panic is active.
   static Future<bool> ensureOwnerSessionUnlockedForPanic(
       BuildContext context) async {
-    final supported = await BiometricAuthService.isSupported();
-    final hasBio = supported && await BiometricAuthService.hasAvailableBiometrics();
+    final canPrompt = await BiometricAuthService.canPromptDeviceAuth();
 
     SecureGate.beginOwnerAuth();
     try {
       bool ok = false;
-      if (hasBio) {
-        ok = await BiometricAuthService.authenticate(reason: 'Unlock');
+      if (canPrompt) {
+        ok = await BiometricAuthService.authenticateWithRetry(reason: 'Unlock');
       } else {
-        ok = true;
+        ok = false;
       }
       if (!ok) {
         await AuditLogService.I.log('owner_auth_panic', status: 'failed');

@@ -10,6 +10,14 @@ class VetrinaPost {
     this.url,
     this.localPath,
     this.mimeType,
+    this.authorUserId,
+    this.geoMode,
+    this.geoLabel,
+    this.geoLat,
+    this.geoLng,
+    this.geoAccuracyM,
+    this.geoSource,
+    this.geoCapturedAt,
   });
 
   final String id;
@@ -22,6 +30,14 @@ class VetrinaPost {
   final String? url;
   final String? localPath;
   final String? mimeType;
+  final String? authorUserId;
+  final String? geoMode; // capture | topic
+  final String? geoLabel;
+  final double? geoLat;
+  final double? geoLng;
+  final double? geoAccuracyM;
+  final String? geoSource; // device_gps | manual_input | text_heuristic
+  final DateTime? geoCapturedAt;
 
   factory VetrinaPost.fromMap(String id, Map<String, dynamic> map) {
     return VetrinaPost(
@@ -35,6 +51,14 @@ class VetrinaPost {
       url: map['url']?.toString(),
       localPath: map['localPath']?.toString(),
       mimeType: map['mimeType']?.toString(),
+      authorUserId: map['authorUserId']?.toString(),
+      geoMode: map['geoMode']?.toString(),
+      geoLabel: map['geoLabel']?.toString(),
+      geoLat: _asDouble(map['geoLat']),
+      geoLng: _asDouble(map['geoLng']),
+      geoAccuracyM: _asDouble(map['geoAccuracyM']),
+      geoSource: map['geoSource']?.toString(),
+      geoCapturedAt: _asNullableDate(map['geoCapturedAt']),
     );
   }
 
@@ -49,6 +73,14 @@ class VetrinaPost {
       'url': url,
       'localPath': localPath,
       'mimeType': mimeType,
+      'authorUserId': authorUserId,
+      'geoMode': geoMode,
+      'geoLabel': geoLabel,
+      'geoLat': geoLat,
+      'geoLng': geoLng,
+      'geoAccuracyM': geoAccuracyM,
+      'geoSource': geoSource,
+      'geoCapturedAt': geoCapturedAt?.millisecondsSinceEpoch,
     };
   }
 
@@ -65,5 +97,20 @@ class VetrinaPost {
     if (v == null) return null;
     if (v is int) return v;
     return int.tryParse(v.toString());
+  }
+
+  static double? _asDouble(dynamic v) {
+    if (v == null) return null;
+    if (v is num) return v.toDouble();
+    return double.tryParse(v.toString());
+  }
+
+  static DateTime? _asNullableDate(dynamic v) {
+    if (v == null) return null;
+    if (v is DateTime) return v;
+    if (v is int) return DateTime.fromMillisecondsSinceEpoch(v);
+    final parsed = int.tryParse(v.toString());
+    if (parsed != null) return DateTime.fromMillisecondsSinceEpoch(parsed);
+    return null;
   }
 }

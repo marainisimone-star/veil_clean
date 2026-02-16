@@ -60,7 +60,10 @@ void main() {
       expect(find.text('Vetrina Showcase'), findsOneWidget);
       expect(find.text('Test Showcase'), findsOneWidget);
       expect(find.text('Latest discussion'), findsOneWidget);
-      expect(find.text('Latest message from fake repo'), findsOneWidget);
+      expect(
+        find.textContaining('User: Latest message from fake repo'),
+        findsOneWidget,
+      );
     });
 
     testWidgets('VetrinaDetailScreen renders and sends message via repository', (tester) async {
@@ -81,7 +84,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 50));
 
       expect(find.text('Test Showcase'), findsOneWidget);
-      expect(find.text('Core rules'), findsOneWidget);
+      expect(find.text('Rules'), findsOneWidget);
       expect(find.text('Discussion'), findsOneWidget);
       expect(find.text('Hello from fake repo'), findsOneWidget);
 
@@ -150,11 +153,11 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.text('Message blocked by moderation'),
+        find.text('Post blocked by moderation'),
         findsOneWidget,
       );
       expect(
-        find.textContaining('This message was not posted because it does not follow showcase rules.'),
+        find.textContaining('Your post was blocked. You can express the same idea in a respectful way.'),
         findsOneWidget,
       );
     });
@@ -187,7 +190,13 @@ void main() {
 }
 
 Widget _wrap(Widget child) {
-  return MaterialApp(home: child);
+  return MaterialApp(
+    theme: ThemeData(
+      useMaterial3: true,
+      splashFactory: InkRipple.splashFactory,
+    ),
+    home: child,
+  );
 }
 
 void _setLargeSurface(WidgetTester tester) {

@@ -11,6 +11,7 @@ import '../data/message_repository.dart' as msgs;
 import '../security/secure_gate.dart';
 import '../security/unlock_profile.dart';
 import '../security/owner_auth_flow.dart';
+import '../security/owner_auth_service.dart';
 import '../security/biometric_auth_service.dart';
 import '../security/bubble_unlock_pattern.dart';
 import '../services/audit_log_service.dart';
@@ -79,6 +80,7 @@ class HiddenPanel {
 
   static Future<bool> _ensureHiddenPanelAccess(BuildContext context) async {
     final unlock = UnlockService();
+    await BiometricAuthService.warmUp();
     if (await unlock.isGlobalPanicActive()) {
       if (!context.mounted) return false;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -96,7 +98,7 @@ class HiddenPanel {
     }
     if (!context.mounted) return false;
 
-    final bioSupported = await BiometricAuthService.isSupported();
+    final bioSupported = await BiometricAuthService.canPromptDeviceAuth();
     if (!context.mounted) return false;
     if (bioSupported) {
       SecureGate.beginOwnerAuth();
@@ -827,9 +829,6 @@ class _PanelSheetState extends State<_PanelSheet> {
     final session = SecureGate.isSessionUnlocked;
     final conv = hasConv ? SecureGate.isConversationUnlocked(convId) : false;
 
-    final isHiddenView = widget.inboxHiddenView == true;
-    final convHidden = widget.conversationHidden == true;
-
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
     final canEditUnlockProfile =
         widget.onSetUnlockProfile != null && _profile != null;
@@ -847,7 +846,8 @@ class _PanelSheetState extends State<_PanelSheet> {
       decoration: BoxDecoration(
         color: scheme.surface,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
+        border: Border.all(
+            color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withAlpha((0.18 * 255).round()),
@@ -889,503 +889,476 @@ class _PanelSheetState extends State<_PanelSheet> {
                     ),
                   ),
                   const SizedBox(height: 6),
-              if (hasConv)
-                _sectionCard(
-                  title: 'Status',
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 6,
-                    children: [
-                      _pill('Session: ${session ? 'Unlocked' : 'Locked'}',
-                          session),
-                      _pill('Conversation: ${conv ? 'Unlocked' : 'Locked'}',
-                          conv),
-                      _pill(
-                          'View: ${widget.threadUnlocked ? 'Hidden' : 'Cover'}',
-                          widget.threadUnlocked),
-                    ],
-                  ),
-                ),
-              _sectionCard(
-                title: 'Views',
-                child: Column(
-                  children: [
-                    if (widget.onToggleInboxView != null)
-                      _actionTile(
-                        icon: Icons.layers_outlined,
-                        title: isHiddenView
-                            ? 'View main inbox'
-                            : 'View hidden inbox',
-                        subtitle: isHiddenView
-                            ? 'Switch back to main inbox.'
-                            : 'Switch to hidden inbox.',
-                        onTap: _busy
-                            ? null
-                            : () {
-                                Navigator.of(context).pop();
-                                widget.onToggleInboxView?.call();
-                              },
+                  if (hasConv)
+                    _sectionCard(
+                      title: 'Status',
+                      child: Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          _pill('Session: ${session ? 'Unlocked' : 'Locked'}',
+                              session),
+                          _pill('Conversation: ${conv ? 'Unlocked' : 'Locked'}',
+                              conv),
+                          _pill(
+                              'View: ${widget.threadUnlocked ? 'Hidden' : 'Cover'}',
+                              widget.threadUnlocked),
+                        ],
                       ),
-                    if (hasConv &&
-                        widget.onToggleConversationHidden != null) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.visibility_off_outlined,
-                        title: convHidden
-                            ? 'Move to main inbox'
-                            : 'Move to hidden inbox',
-                        subtitle: convHidden
-                            ? 'Make this conversation visible.'
-                            : 'Hide this conversation.',
-                        onTap: _busy
-                            ? null
-                            : () {
-                                Navigator.of(context).pop();
-                                widget.onToggleConversationHidden?.call();
-                              },
-                      ),
-                    ],
-                    if (hasConv && widget.onManageMembers != null) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.group_outlined,
-                        title: 'Manage members',
-                        subtitle: 'Add or remove members.',
-                        onTap: _busy
-                            ? null
-                            : () {
-                                Navigator.of(context).pop();
-                                widget.onManageMembers?.call();
-                              },
-                      ),
-                    ],
-                    if (hasConv && widget.onSetMessageTtl != null) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.timer_outlined,
-                        title: 'Auto-delete',
-                        subtitle:
-                            'Current: ${_ttlLabel(widget.messageTtlMinutes)}',
-                        onTap: _busy ? null : _pickTtl,
-                      ),
-                    ],
-                  ],
-                ),
-                ),
-              _sectionCard(
-                title: 'Hidden panel security',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _hasHiddenPin
-                          ? 'Access protected (biometrics or Hidden PIN).'
-                          : 'No Hidden Panel PIN set yet.',
-                      style: TextStyle(color: muted, fontSize: 12),
                     ),
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.lock_outline,
-                      title:
-                          _hasHiddenPin ? 'Change Hidden Panel PIN' : 'Set Hidden Panel PIN',
-                      subtitle: _hasHiddenPin
-                          ? 'PIN must be different from app PIN.'
-                          : 'Required to protect Hidden Panel access.',
-                      onTap: _busy ? null : _changeHiddenPanelPin,
-                    ),
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.security_outlined,
-                      title: 'Recover Hidden Panel PIN',
-                      subtitle: 'App PIN + biometrics required.',
-                      onTap: _busy ? null : _recoverHiddenPanelPin,
-                    ),
-                  ],
-                ),
-              ),
-              if (canEditUnlockProfile)
-                _sectionCard(
-                  title: 'Unlock methods',
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      if (!_unlockMethodsUnlocked)
-                        _actionTile(
-                          icon: Icons.verified_user_outlined,
-                          title: 'Unlock settings',
-                          subtitle: 'Require biometrics/PIN to edit.',
-                          onTap: _busy ? null : _unlockMethodsGate,
-                        )
-                      else ...[
-                        _sectionTitle('Hidden panel access'),
-                        _switchRow(
-                          label: 'Pull down to open hidden panel',
-                          value: _profile!.pullDownPanel,
-                          onChanged: (v) => _setProfile(
-                              _profile!.copyWith(pullDownPanel: v)),
-                        ),
-                        _switchRow(
-                          label: 'Double tap on title',
-                          value: _profile!.doubleTapTitle,
-                          onChanged: (v) => _setProfile(
-                              _profile!.copyWith(doubleTapTitle: v)),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              _sectionCard(
-                title: 'Bubble unlock signal',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      _bubblePattern.isSet
-                          ? 'Signal saved.'
-                          : 'No signal saved yet.',
-                      style: TextStyle(color: muted, fontSize: 12),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Tip: the pad represents a bubble. Top of the pad = top of the bubble.',
-                      style: TextStyle(color: muted, fontSize: 12),
-                    ),
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.gesture_outlined,
-                      title: 'Configure signal',
-                      subtitle: 'Tap/gesture pattern used to reveal bubbles.',
-                      onTap: _busy ? null : _configureBubblePattern,
-                    ),
-                    if (_bubblePattern.isSet) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.delete_outline,
-                        title: 'Clear signal',
-                        subtitle: 'Remove the current bubble unlock signal.',
-                        onTap: _busy ? null : _clearBubblePattern,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              if (_coverSettings != null)
-                _sectionCard(
-                  title: 'Cover AI (local)',
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      _switchRow(
-                        label: 'Generate cover text locally',
-                        value: _coverSettings!.enabled,
-                        onChanged: (v) => _setCoverSettings(
-                          _coverSettings!.copyWith(enabled: v),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      _switchRow(
-                        label: 'Automatic language',
-                        value: _coverSettings!.languageMode == 'auto',
-                        onChanged: (v) {
-                          final nextMode = v
-                              ? 'auto'
-                              : (_deviceLang() == 'it' ? 'it' : 'en');
-                          _setCoverSettings(
-                            _coverSettings!.copyWith(languageMode: nextMode),
-                          );
-                        },
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Exclusive language',
-                        style: TextStyle(
-                          color: muted,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      IgnorePointer(
-                        ignoring: _coverSettings!.languageMode == 'auto',
-                        child: Opacity(
-                          opacity:
-                              _coverSettings!.languageMode == 'auto' ? 0.5 : 1,
-                          child: Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            children: [
-                              _langChip('it', 'Italiano'),
-                              _langChip('en', 'English'),
-                            ],
+                  _sectionCard(
+                    title: 'Conversation',
+                    child: Column(
+                      children: [
+                        if (hasConv && widget.onManageMembers != null)
+                          _actionTile(
+                            icon: Icons.group_outlined,
+                            title: 'Manage members',
+                            subtitle: 'Add or remove members.',
+                            onTap: _busy
+                                ? null
+                                : () {
+                                    Navigator.of(context).pop();
+                                    widget.onManageMembers?.call();
+                                  },
                           ),
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        'Local only: no network requests.',
-                        style: TextStyle(color: muted, fontSize: 11),
-                      ),
-                    ],
+                        if (hasConv && widget.onSetMessageTtl != null) ...[
+                          const SizedBox(height: 8),
+                          _actionTile(
+                            icon: Icons.timer_outlined,
+                            title: 'Auto-delete',
+                            subtitle:
+                                'Current: ${_ttlLabel(widget.messageTtlMinutes)}',
+                            onTap: _busy ? null : _pickTtl,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
-                ),
-              _sectionCard(
-                title: 'Backup & import',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                      _sectionTitle('Backup'),
-                      _actionTile(
-                        icon: Icons.security_outlined,
-                        title: 'Backup status',
-                        subtitle: 'See what is stored locally vs cloud.',
-                        onTap: _busy ? null : () => Navigator.pushNamed(context, AppRoutes.backupStatus),
-                      ),
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.save_alt,
-                        title: 'Backup (full)',
-                        subtitle: 'Save everything to a location you choose.',
-                        onTap: _busy ? null : _doBackup,
-                    ),
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.save_alt,
-                      title: 'Backup contacts only',
-                      subtitle: 'Save only contacts.',
-                      onTap: _busy ? null : _doBackupContacts,
-                    ),
-                    if (hasConv) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.save_alt,
-                        title: 'Backup this conversation',
-                        subtitle: 'Save only this conversation.',
-                        onTap: _busy ? null : _doBackupConversation,
-                      ),
-                    ],
-                    const SizedBox(height: 12),
-                    _sectionTitle('Import'),
-                    _actionTile(
-                      icon: Icons.folder_open,
-                      title: 'Import (full)',
-                      subtitle: 'Load a previously saved full backup.',
-                      onTap: _busy ? null : _doImport,
-                    ),
-                    if (Platform.isAndroid) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.download_for_offline_outlined,
-                        title: 'Import from Downloads',
-                        subtitle: 'Pick a backup saved in Downloads.',
-                        onTap: _busy ? null : _doImportFromDownloads,
-                      ),
-                    ],
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.folder_open,
-                      title: 'Import contacts only',
-                      subtitle: 'Load contacts from a backup file.',
-                      onTap: _busy ? null : _doImportContacts,
-                    ),
-                    if (hasConv) ...[
-                      const SizedBox(height: 8),
-                      _actionTile(
-                        icon: Icons.folder_open,
-                        title: 'Import into this conversation',
-                        subtitle: 'Load a conversation backup.',
-                        onTap: _busy ? null : _doImportConversation,
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-              _sectionCard(
-                title: 'Notifications',
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _actionTile(
-                      icon: Icons.notifications_active_outlined,
-                      title: 'Test incoming chat',
-                      subtitle: 'Pick a contact and deliver a test message.',
-                      onTap: _busy ? null : _showTestNotificationPrompt,
-                    ),
-                    const SizedBox(height: 8),
-                    _actionTile(
-                      icon: Icons.key_outlined,
-                      title: 'Copy FCM token',
-                      subtitle: 'Copy the device token for Firebase tests.',
-                      onTap: _busy
-                          ? null
-                          : () async {
-                              final messenger =
-                                  ScaffoldMessenger.of(context);
-                              final token =
-                                  NotificationService.I.getCachedToken() ??
-                                      await NotificationService.I.refreshToken();
-                              if (token == null || token.trim().isEmpty) {
-                                if (!mounted) return;
-                                messenger.showSnackBar(
-                                  const SnackBar(
-                                      content: Text('Token not available yet.')),
-                                );
-                                return;
-                              }
-                              await Clipboard.setData(
-                                  ClipboardData(text: token));
-                              if (!mounted) return;
-                              messenger.showSnackBar(
-                                const SnackBar(
-                                    content: Text('FCM token copied.')),
-                              );
-                            },
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'Firebase Console → Cloud Messaging → Send test message → paste token.',
-                      style: TextStyle(color: muted, fontSize: 11),
-                    ),
-                  ],
-                ),
-              ),
-              if (hasThreadOps)
-                _sectionCard(
-                  title: 'Security',
-                  child: Column(
-                    children: [
-                      if (_requireAppUnlock != null)
-                        _switchRow(
-                          label: 'Require PIN on app open',
-                          value: _requireAppUnlock!,
-                          onChanged: (v) => _setRequireAppUnlock(v),
+                  _sectionCard(
+                    title: 'Hidden panel security',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _hasHiddenPin
+                              ? 'Access protected (biometrics or Hidden PIN).'
+                              : 'No Hidden Panel PIN set yet.',
+                          style: TextStyle(color: muted, fontSize: 12),
                         ),
-                      if (widget.onClearCache != null)
-                        _actionTile(
-                          icon: Icons.cleaning_services_outlined,
-                          title: 'Clear cache',
-                          subtitle: 'Forget revealed content.',
-                          onTap: _busy
-                              ? null
-                              : () {
-                                  Navigator.of(context).pop();
-                                  widget.onClearCache?.call();
-                                },
-                        ),
-                      if (widget.onLockNow != null) ...[
                         const SizedBox(height: 8),
                         _actionTile(
                           icon: Icons.lock_outline,
-                          title: 'Lock',
-                          subtitle: 'Hide content now.',
-                          onTap: _busy
-                              ? null
-                              : () {
-                                  Navigator.of(context).pop();
-                                  widget.onLockNow?.call();
-                                },
+                          title: _hasHiddenPin
+                              ? 'Change Hidden Panel PIN'
+                              : 'Set Hidden Panel PIN',
+                          subtitle: _hasHiddenPin
+                              ? 'PIN must be different from app PIN.'
+                              : 'Required to protect Hidden Panel access.',
+                          onTap: _busy ? null : _changeHiddenPanelPin,
+                        ),
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.security_outlined,
+                          title: 'Recover Hidden Panel PIN',
+                          subtitle: 'App PIN + biometrics required.',
+                          onTap: _busy ? null : _recoverHiddenPanelPin,
                         ),
                       ],
-                    ],
+                    ),
                   ),
-                ),
-              if (session)
-                _sectionCard(
-                  title: 'Owner audit log',
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
+                  if (canEditUnlockProfile)
+                    _sectionCard(
+                      title: 'Unlock methods',
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          _filterChip(_AuditFilter.all, 'All'),
-                          _filterChip(_AuditFilter.security, 'Security'),
-                          _filterChip(_AuditFilter.backup, 'Backup'),
-                          _filterChip(_AuditFilter.errors, 'Errors'),
+                          if (!_unlockMethodsUnlocked)
+                            _actionTile(
+                              icon: Icons.verified_user_outlined,
+                              title: 'Unlock settings',
+                              subtitle: 'Require biometrics/PIN to edit.',
+                              onTap: _busy ? null : _unlockMethodsGate,
+                            )
+                          else ...[
+                            _sectionTitle('Hidden panel access'),
+                            _switchRow(
+                              label: 'Pull down to open hidden panel',
+                              value: _profile!.pullDownPanel,
+                              onChanged: (v) => _setProfile(
+                                  _profile!.copyWith(pullDownPanel: v)),
+                            ),
+                            _switchRow(
+                              label: 'Double tap on title',
+                              value: _profile!.doubleTapTitle,
+                              onChanged: (v) => _setProfile(
+                                  _profile!.copyWith(doubleTapTitle: v)),
+                            ),
+                          ],
                         ],
                       ),
-                      const SizedBox(height: 10),
-                      if (filteredAuditEntries.isEmpty)
+                    ),
+                  _sectionCard(
+                    title: 'Bubble unlock signal',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          'No entries for this filter.',
+                          _bubblePattern.isSet
+                              ? 'Signal saved.'
+                              : 'No signal saved yet.',
                           style: TextStyle(color: muted, fontSize: 12),
-                        )
-                      else
-                        ...filteredAuditEntries.map((e) {
-                          final status = e.status.trim();
-                          final ts = _formatAuditTime(e.timestamp);
-                          final convSuffix = e.conversationId.isEmpty
-                              ? ''
-                              : ' · ${e.conversationId}';
-                          final noteSuffix =
-                              e.note.isEmpty ? '' : ' · ${e.note}';
-                          final subtitle = '$ts$convSuffix$noteSuffix';
-                          return Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Container(
-                                  margin: const EdgeInsets.only(top: 4),
-                                  width: 6,
-                                  height: 6,
-                                  decoration: BoxDecoration(
-                                    color: status == 'ok'
-                                        ? scheme.primary
-                                        : (status.isEmpty
-                                            ? muted
-                                            : scheme.tertiary),
-                                    borderRadius: BorderRadius.circular(99),
-                                  ),
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Tip: the pad represents a bubble. Top of the pad = top of the bubble.',
+                          style: TextStyle(color: muted, fontSize: 12),
+                        ),
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.gesture_outlined,
+                          title: 'Configure signal',
+                          subtitle:
+                              'Tap/gesture pattern used to reveal bubbles.',
+                          onTap: _busy ? null : _configureBubblePattern,
+                        ),
+                        if (_bubblePattern.isSet) ...[
+                          const SizedBox(height: 8),
+                          _actionTile(
+                            icon: Icons.delete_outline,
+                            title: 'Clear signal',
+                            subtitle:
+                                'Remove the current bubble unlock signal.',
+                            onTap: _busy ? null : _clearBubblePattern,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (_coverSettings != null)
+                    _sectionCard(
+                      title: 'Cover AI (local)',
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _switchRow(
+                            label: 'Generate cover text locally',
+                            value: _coverSettings!.enabled,
+                            onChanged: (v) => _setCoverSettings(
+                              _coverSettings!.copyWith(enabled: v),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          _switchRow(
+                            label: 'Automatic language',
+                            value: _coverSettings!.languageMode == 'auto',
+                            onChanged: (v) {
+                              final nextMode = v
+                                  ? 'auto'
+                                  : (_deviceLang() == 'it' ? 'it' : 'en');
+                              _setCoverSettings(
+                                _coverSettings!
+                                    .copyWith(languageMode: nextMode),
+                              );
+                            },
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Exclusive language',
+                            style: TextStyle(
+                              color: muted,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          IgnorePointer(
+                            ignoring: _coverSettings!.languageMode == 'auto',
+                            child: Opacity(
+                              opacity: _coverSettings!.languageMode == 'auto'
+                                  ? 0.5
+                                  : 1,
+                              child: Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  _langChip('it', 'Italiano'),
+                                  _langChip('en', 'English'),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Text(
+                            'Local only: no network requests.',
+                            style: TextStyle(color: muted, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                  _sectionCard(
+                    title: 'Backup & import',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _sectionTitle('Backup'),
+                        _actionTile(
+                          icon: Icons.security_outlined,
+                          title: 'Backup status',
+                          subtitle: 'See what is stored locally vs cloud.',
+                          onTap: _busy
+                              ? null
+                              : () => Navigator.pushNamed(
+                                  context, AppRoutes.backupStatus),
+                        ),
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.save_alt,
+                          title: 'Backup (full)',
+                          subtitle: 'Save everything to a location you choose.',
+                          onTap: _busy ? null : _doBackup,
+                        ),
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.save_alt,
+                          title: 'Backup contacts only',
+                          subtitle: 'Save only contacts.',
+                          onTap: _busy ? null : _doBackupContacts,
+                        ),
+                        if (hasConv) ...[
+                          const SizedBox(height: 8),
+                          _actionTile(
+                            icon: Icons.save_alt,
+                            title: 'Backup this conversation',
+                            subtitle: 'Save only this conversation.',
+                            onTap: _busy ? null : _doBackupConversation,
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                        _sectionTitle('Import'),
+                        _actionTile(
+                          icon: Icons.folder_open,
+                          title: 'Import (full)',
+                          subtitle: 'Load a previously saved full backup.',
+                          onTap: _busy ? null : _doImport,
+                        ),
+                        if (Platform.isAndroid) ...[
+                          const SizedBox(height: 8),
+                          _actionTile(
+                            icon: Icons.download_for_offline_outlined,
+                            title: 'Import from Downloads',
+                            subtitle: 'Pick a backup saved in Downloads.',
+                            onTap: _busy ? null : _doImportFromDownloads,
+                          ),
+                        ],
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.folder_open,
+                          title: 'Import contacts only',
+                          subtitle: 'Load contacts from a backup file.',
+                          onTap: _busy ? null : _doImportContacts,
+                        ),
+                        if (hasConv) ...[
+                          const SizedBox(height: 8),
+                          _actionTile(
+                            icon: Icons.folder_open,
+                            title: 'Import into this conversation',
+                            subtitle: 'Load a conversation backup.',
+                            onTap: _busy ? null : _doImportConversation,
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  _sectionCard(
+                    title: 'Notifications',
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        _actionTile(
+                          icon: Icons.notifications_active_outlined,
+                          title: 'Test incoming chat',
+                          subtitle:
+                              'Pick a contact and deliver a test message.',
+                          onTap: _busy ? null : _showTestNotificationPrompt,
+                        ),
+                        const SizedBox(height: 8),
+                        _actionTile(
+                          icon: Icons.key_outlined,
+                          title: 'Copy FCM token',
+                          subtitle: 'Copy the device token for Firebase tests.',
+                          onTap: _busy
+                              ? null
+                              : () async {
+                                  final messenger =
+                                      ScaffoldMessenger.of(context);
+                                  final token =
+                                      NotificationService.I.getCachedToken() ??
+                                          await NotificationService.I
+                                              .refreshToken();
+                                  if (token == null || token.trim().isEmpty) {
+                                    if (!mounted) return;
+                                    messenger.showSnackBar(
+                                      const SnackBar(
+                                          content:
+                                              Text('Token not available yet.')),
+                                    );
+                                    return;
+                                  }
+                                  await Clipboard.setData(
+                                      ClipboardData(text: token));
+                                  if (!mounted) return;
+                                  messenger.showSnackBar(
+                                    const SnackBar(
+                                        content: Text('FCM token copied.')),
+                                  );
+                                },
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          'Firebase Console → Cloud Messaging → Send test message → paste token.',
+                          style: TextStyle(color: muted, fontSize: 11),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (hasThreadOps)
+                    _sectionCard(
+                      title: 'Security',
+                      child: Column(
+                        children: [
+                          if (_requireAppUnlock != null)
+                            _switchRow(
+                              label: 'Require PIN on app open',
+                              value: _requireAppUnlock!,
+                              onChanged: (v) => _setRequireAppUnlock(v),
+                            ),
+                          if (widget.onClearCache != null)
+                            _actionTile(
+                              icon: Icons.cleaning_services_outlined,
+                              title: 'Clear cache',
+                              subtitle: 'Forget revealed content.',
+                              onTap: _busy
+                                  ? null
+                                  : () {
+                                      Navigator.of(context).pop();
+                                      widget.onClearCache?.call();
+                                    },
+                            ),
+                          if (widget.onLockNow != null) ...[
+                            const SizedBox(height: 8),
+                            _actionTile(
+                              icon: Icons.lock_outline,
+                              title: 'Lock',
+                              subtitle: 'Hide content now.',
+                              onTap: _busy
+                                  ? null
+                                  : () {
+                                      Navigator.of(context).pop();
+                                      widget.onLockNow?.call();
+                                    },
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  if (session)
+                    _sectionCard(
+                      title: 'Owner audit log',
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              _filterChip(_AuditFilter.all, 'All'),
+                              _filterChip(_AuditFilter.security, 'Security'),
+                              _filterChip(_AuditFilter.backup, 'Backup'),
+                              _filterChip(_AuditFilter.errors, 'Errors'),
+                            ],
+                          ),
+                          const SizedBox(height: 10),
+                          if (filteredAuditEntries.isEmpty)
+                            Text(
+                              'No entries for this filter.',
+                              style: TextStyle(color: muted, fontSize: 12),
+                            )
+                          else
+                            ...filteredAuditEntries.map((e) {
+                              final status = e.status.trim();
+                              final ts = _formatAuditTime(e.timestamp);
+                              final convSuffix = e.conversationId.isEmpty
+                                  ? ''
+                                  : ' · ${e.conversationId}';
+                              final noteSuffix =
+                                  e.note.isEmpty ? '' : ' · ${e.note}';
+                              final subtitle = '$ts$convSuffix$noteSuffix';
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Container(
+                                      margin: const EdgeInsets.only(top: 4),
+                                      width: 6,
+                                      height: 6,
+                                      decoration: BoxDecoration(
+                                        color: status == 'ok'
+                                            ? scheme.primary
+                                            : (status.isEmpty
+                                                ? muted
+                                                : scheme.tertiary),
+                                        borderRadius: BorderRadius.circular(99),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            _eventLabel(e.event),
+                                            style: TextStyle(
+                                                color: fg, fontSize: 12),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            subtitle,
+                                            style: TextStyle(
+                                                color: muted, fontSize: 11),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        _eventLabel(e.event),
-                                        style: TextStyle(
-                                            color: fg, fontSize: 12),
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        subtitle,
-                                        style: TextStyle(
-                                            color: muted,
-                                            fontSize: 11),
-                                      ),
-                                    ],
-                                  ),
+                              );
+                            }),
+                          const SizedBox(height: 6),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Wrap(
+                              spacing: 8,
+                              runSpacing: 6,
+                              children: [
+                                TextButton.icon(
+                                  onPressed: _busy ? null : _exportAuditLog,
+                                  icon: const Icon(Icons.download_outlined),
+                                  label: const Text('Export log'),
+                                ),
+                                TextButton.icon(
+                                  onPressed: _busy ? null : _clearAuditLog,
+                                  icon: const Icon(Icons.delete_outline),
+                                  label: const Text('Clear log'),
                                 ),
                               ],
                             ),
-                          );
-                        }),
-                      const SizedBox(height: 6),
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
-                          children: [
-                            TextButton.icon(
-                              onPressed: _busy ? null : _exportAuditLog,
-                              icon: const Icon(Icons.download_outlined),
-                              label: const Text('Export log'),
-                            ),
-                            TextButton.icon(
-                              onPressed: _busy ? null : _clearAuditLog,
-                              icon: const Icon(Icons.delete_outline),
-                              label: const Text('Clear log'),
-                            ),
-                          ],
-                        ),
+                          ),
+                        ],
                       ),
-                    ],
-                  ),
-                ),
+                    ),
                   const SizedBox(height: 10),
                 ],
               ),
@@ -1403,7 +1376,8 @@ class _PanelSheetState extends State<_PanelSheet> {
                   ),
                   border: Border(
                     bottom: BorderSide(
-                      color: scheme.outlineVariant.withAlpha((0.35 * 255).round()),
+                      color:
+                          scheme.outlineVariant.withAlpha((0.35 * 255).round()),
                     ),
                   ),
                 ),
@@ -1419,8 +1393,10 @@ class _PanelSheetState extends State<_PanelSheet> {
                             borderRadius: BorderRadius.circular(8),
                           ),
                         ),
-                        onPressed: _busy ? null : () => Navigator.of(context).pop(),
-                        child: const Text('Back', style: TextStyle(fontSize: 12)),
+                        onPressed:
+                            _busy ? null : () => Navigator.of(context).pop(),
+                        child:
+                            const Text('Back', style: TextStyle(fontSize: 12)),
                       ),
                     ),
                     Expanded(
@@ -1439,39 +1415,7 @@ class _PanelSheetState extends State<_PanelSheet> {
                         ),
                       ),
                     ),
-                    SizedBox(
-                      width: 128,
-                      height: 36,
-                      child: (widget.onToggleInboxView != null)
-                          ? OutlinedButton(
-                              style: OutlinedButton.styleFrom(
-                                padding: EdgeInsets.zero,
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                              ),
-                              onPressed: _busy
-                                  ? null
-                                  : () {
-                                      Navigator.of(context).pop();
-                                      widget.onToggleInboxView?.call();
-                                    },
-                              child: FittedBox(
-                                fit: BoxFit.scaleDown,
-                                child: Text(
-                                  (widget.inboxHiddenView == true)
-                                      ? 'Inbox'
-                                      : 'Hidden Inbox',
-                                  textAlign: TextAlign.center,
-                                  style: const TextStyle(fontSize: 12),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  softWrap: false,
-                                ),
-                              ),
-                            )
-                          : const SizedBox.shrink(),
-                    ),
+                    const SizedBox(width: 128, height: 36),
                   ],
                 ),
               ),
@@ -1561,12 +1505,33 @@ class _PanelSheetState extends State<_PanelSheet> {
         return false;
       }
       final ok = await OwnerAuthFlow.ensureOwnerSessionUnlocked(context);
-      if (!ok && mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Authentication required.')),
-        );
+      if (ok) {
+        return true;
       }
-      return ok;
+      final pin = await _askPinDialog('Confirm PIN');
+      if (pin == null || pin.trim().isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Authentication required.')),
+          );
+        }
+        return false;
+      }
+      final unlock = UnlockService();
+      final ownerAuth = OwnerAuthService();
+      final raw = pin.trim();
+      final pinOk = await unlock.verifyHiddenPanelPin(raw) ||
+          await unlock.verifyPassphrase(raw) ||
+          await ownerAuth.verifyAnyPin(raw);
+      if (!pinOk) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Wrong PIN.')),
+          );
+        }
+        return false;
+      }
+      return true;
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1792,7 +1757,7 @@ class _PanelSheetState extends State<_PanelSheet> {
 
     final path = await _showBubblePatternDialog();
     if (!mounted) return;
-    if (path == null || path.length < 6) return;
+    if (path == null || path.length < 4) return;
 
     final ok = await _ensureOwnerUnlock();
     if (!ok) return;
@@ -1854,7 +1819,7 @@ class _PanelSheetState extends State<_PanelSheet> {
         }
 
         void advance(StateSetter setLocal) {
-          if (current.length < 6) {
+          if (current.length < 4) {
             error = 'Signal too short (draw a longer gesture).';
             setLocal(() {});
             return;
@@ -1891,14 +1856,17 @@ class _PanelSheetState extends State<_PanelSheet> {
                     children: [
                       const SizedBox(height: 8),
                       _gesturePad(
-                        onInput: (local, size) => addPoint(local, size, setLocal),
+                        onInput: (local, size) =>
+                            addPoint(local, size, setLocal),
                         active: current,
                       ),
                       const SizedBox(height: 8),
-                        Text(
-                          'Points: ${current.length}',
-                          style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
-                        ),
+                      Text(
+                        'Points: ${current.length}',
+                        style: TextStyle(
+                            color:
+                                Theme.of(context).colorScheme.onSurfaceVariant),
+                      ),
                       if (error != null) ...[
                         const SizedBox(height: 6),
                         Text(error!, style: const TextStyle(color: Colors.red)),
@@ -1969,7 +1937,7 @@ class _PanelSheetState extends State<_PanelSheet> {
       sum += sqrt(dx * dx + dy * dy);
     }
     final avg = sum / aa.length;
-    return avg < 0.12;
+    return avg < 0.18;
   }
 
   List<Offset> _resample(List<Offset> pts, int count) {
@@ -2028,7 +1996,6 @@ class _PanelSheetState extends State<_PanelSheet> {
     Contact? selected = contacts.isNotEmpty ? contacts.first : null;
     String query = '';
     String message = '';
-    bool sendToHidden = false;
 
     final picked = await showDialog<_IncomingTest>(
       context: context,
@@ -2075,9 +2042,8 @@ class _PanelSheetState extends State<_PanelSheet> {
                           itemCount: filtered.length,
                           itemBuilder: (ctx2, i) {
                             final c = filtered[i];
-                            final title = c.coverName.isEmpty
-                                ? '(no name)'
-                                : c.coverName;
+                            final title =
+                                c.coverName.isEmpty ? '(no name)' : c.coverName;
                             final isSelected = selected?.id == c.id;
                             return ListTile(
                               title: Text(title),
@@ -2107,20 +2073,9 @@ class _PanelSheetState extends State<_PanelSheet> {
                           _IncomingTest(
                             contact: selected!,
                             text: message.trim(),
-                            hidden: sendToHidden,
+                            hidden: false,
                           ),
                         ),
-                      ),
-                      const SizedBox(height: 6),
-                      CheckboxListTile(
-                        contentPadding: EdgeInsets.zero,
-                        value: sendToHidden,
-                        onChanged: (v) {
-                          sendToHidden = v == true;
-                          setLocal(() {});
-                        },
-                        title: const Text('Send to Hidden Inbox'),
-                        subtitle: const Text('Notification will be generic.'),
                       ),
                     ],
                   ),
@@ -2141,7 +2096,7 @@ class _PanelSheetState extends State<_PanelSheet> {
                         _IncomingTest(
                           contact: selected!,
                           text: message.trim(),
-                          hidden: sendToHidden,
+                          hidden: false,
                         ),
                       );
                     },
@@ -2164,10 +2119,6 @@ class _PanelSheetState extends State<_PanelSheet> {
       fallbackTitle: contact.coverName,
     );
 
-    if (res.hidden) {
-      await _convs.setHidden(conversationId: conv.id, hidden: true);
-    }
-
     final text = res.text.isEmpty ? 'Hi.' : res.text;
     await _msgs.receiveMessage(
       conversationId: conv.id,
@@ -2175,12 +2126,9 @@ class _PanelSheetState extends State<_PanelSheet> {
       authorId: 'c_${contact.id}',
       authorName: contact.coverName.isEmpty ? 'Contact' : contact.coverName,
     );
-    if (res.hidden) {
-      await _convs.setHidden(conversationId: conv.id, hidden: true);
-    }
     await NotificationService.I.showTestNotification(
       sender: contact.coverName.isEmpty ? null : contact.coverName,
-      hidden: res.hidden,
+      hidden: false,
     );
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -2393,7 +2341,8 @@ class _PanelSheetState extends State<_PanelSheet> {
         fontWeight: FontWeight.w600,
       ),
       backgroundColor: scheme.surface,
-      side: BorderSide(color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
+      side: BorderSide(
+          color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
     );
   }
 
@@ -2417,7 +2366,8 @@ class _PanelSheetState extends State<_PanelSheet> {
         fontWeight: FontWeight.w600,
       ),
       backgroundColor: scheme.surface,
-      side: BorderSide(color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
+      side: BorderSide(
+          color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
     );
   }
 

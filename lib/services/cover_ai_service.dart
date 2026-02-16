@@ -75,12 +75,18 @@ class CoverAiService {
   }) {
     if (override == 'it' || override == 'en') return override!;
     final trimmed = text.trim();
+    final detected = detectLanguage(text);
+    if (detected == 'unknown') {
+      final last = _getLastLang(conversationId);
+      if (last != null) return last;
+      if (fallback == 'it' || fallback == 'en') return fallback!;
+      return 'en';
+    }
     if (trimmed.length < 8) {
       final last = _getLastLang(conversationId);
       if (last != null) return last;
       if (fallback == 'it' || fallback == 'en') return fallback!;
     }
-    final detected = detectLanguage(text);
     return _updateLangState(conversationId, detected);
   }
 
@@ -141,7 +147,8 @@ class CoverAiService {
   }
 
   String _keyLastLang(String conversationId) => '$_kLangPrefix$conversationId';
-  String _keyLangState(String conversationId) => '$_kLangStatePrefix$conversationId';
+  String _keyLangState(String conversationId) =>
+      '$_kLangStatePrefix$conversationId';
 
   String? _getLastLang(String conversationId) {
     final v = LocalStorage.getString(_keyLastLang(conversationId));
@@ -170,7 +177,8 @@ class CoverAiService {
       }
     }
 
-    final last = (state['last'] ?? _getLastLang(conversationId) ?? '').toString();
+    final last =
+        (state['last'] ?? _getLastLang(conversationId) ?? '').toString();
     final candidate = (state['candidate'] ?? '').toString();
     final candidateCount = (state['candidateCount'] is int)
         ? state['candidateCount'] as int
@@ -207,46 +215,74 @@ class CoverAiService {
       'candidate': newCandidate,
       'candidateCount': newCandidateCount,
     };
-    LocalStorage.setString(_keyLangState(conversationId), jsonEncode(nextState));
+    LocalStorage.setString(
+        _keyLangState(conversationId), jsonEncode(nextState));
 
     return newLast.isEmpty ? detected : newLast;
   }
-
 
   // ---------------- Language ----------------
 
   String detectLanguage(String text) {
     final lower = text.toLowerCase();
-    if (_scoreItalian(lower) >= _scoreEnglish(lower)) return 'it';
+    if (_looksLikeNonsense(lower)) return 'unknown';
+    final it = _scoreItalian(lower);
+    final en = _scoreEnglish(lower);
+    if (en > it) return 'en';
+    if (it > en) return 'it';
+    // Tie-break for neutral text: keep English by default.
     return 'en';
+  }
+
+  bool _looksLikeNonsense(String text) {
+    final letters = RegExp(r'[a-zA-Z]').allMatches(text).length;
+    if (letters < 6) return true;
+    final words = RegExp(r"[a-zA-Z']+")
+        .allMatches(text)
+        .map((m) => m.group(0)!.toLowerCase())
+        .toList(growable: false);
+    if (words.isEmpty) return true;
+    final avgLen = words.fold<int>(0, (a, b) => a + b.length) / words.length;
+    final hasVeryLongWord = words.any((w) => w.length >= 12);
+    final repeatedConsonants = RegExp(r'[bcdfghjklmnpqrstvwxyz]{6,}')
+        .hasMatch(text.replaceAll(RegExp(r'[^a-zA-Z]'), '').toLowerCase());
+    return (avgLen > 8.2 && hasVeryLongWord) || repeatedConsonants;
   }
 
   int _scoreItalian(String text) {
     var score = 0;
-    const markers = [
-      ' che ',
-      ' non ',
-      ' per ',
-      ' con ',
-      ' una ',
-      ' come ',
-      ' qui ',
-      ' quindi ',
-      ' allora ',
-      ' grazie ',
-      ' ok ',
-      ' ciao ',
-      ' domani ',
-      ' oggi ',
-      ' dopo ',
-      ' stasera ',
-      ' riun',
-      ' fattur',
-      ' consegna',
-      ' progetto',
+    const words = [
+      'che',
+      'non',
+      'per',
+      'con',
+      'una',
+      'come',
+      'qui',
+      'quindi',
+      'allora',
+      'grazie',
+      'ciao',
+      'domani',
+      'oggi',
+      'dopo',
+      'stasera',
+      'sono',
+      'sei',
+      'abbiamo',
+      'devo',
+      'devi',
+      'questo',
+      'quello',
+      'riunione',
+      'fattura',
+      'consegna',
+      'progetto',
+      'messaggio',
+      'italiano',
     ];
-    for (final m in markers) {
-      if (text.contains(m)) score += 2;
+    for (final w in words) {
+      if (_containsWord(text, w)) score += 2;
     }
     const chars = ['à', 'è', 'é', 'ì', 'ò', 'ù'];
     for (final c in chars) {
@@ -257,74 +293,115 @@ class CoverAiService {
 
   int _scoreEnglish(String text) {
     var score = 0;
-    const markers = [
-      ' the ',
-      ' and ',
-      ' for ',
-      ' with ',
-      ' you ',
-      ' hi ',
-      ' hello ',
-      ' thanks ',
-      ' ok ',
-      ' tomorrow ',
-      ' today ',
-      ' later ',
-      ' meeting ',
-      ' invoice ',
-      ' project ',
-      ' delivery ',
-      ' update ',
+    const words = [
+      'the',
+      'and',
+      'for',
+      'with',
+      'you',
+      'hi',
+      'hello',
+      'thanks',
+      'tomorrow',
+      'today',
+      'later',
+      'meeting',
+      'invoice',
+      'project',
+      'delivery',
+      'update',
+      'message',
+      'please',
+      'should',
+      'could',
     ];
-    for (final m in markers) {
-      if (text.contains(m)) score += 2;
+    for (final w in words) {
+      if (_containsWord(text, w)) score += 2;
     }
     return score;
   }
 
+  bool _containsWord(String text, String word) {
+    return RegExp('\\b${RegExp.escape(word)}\\b', caseSensitive: false)
+        .hasMatch(text);
+  }
+
   // ---------------- Templates ----------------
 
-  String _inferTopic(String real, {required bool isBusiness, required String lang}) {
+  String _inferTopic(String real,
+      {required bool isBusiness, required String lang}) {
     final l = real.toLowerCase();
 
     if (l.contains('contract') || l.contains('contratt') || l.contains('nda')) {
-      return isBusiness ? (lang == 'it' ? 'il contratto' : 'the contract') : (lang == 'it' ? 'i documenti' : 'the docs');
+      return isBusiness
+          ? (lang == 'it' ? 'il contratto' : 'the contract')
+          : (lang == 'it' ? 'i documenti' : 'the docs');
     }
-    if (l.contains('budget') || l.contains('costo') || l.contains('preventiv')) {
-      return isBusiness ? (lang == 'it' ? 'il budget' : 'the budget') : (lang == 'it' ? 'le spese' : 'the costs');
+    if (l.contains('budget') ||
+        l.contains('costo') ||
+        l.contains('preventiv')) {
+      return isBusiness
+          ? (lang == 'it' ? 'il budget' : 'the budget')
+          : (lang == 'it' ? 'le spese' : 'the costs');
     }
-    if (l.contains('deadline') || l.contains('scadenza') || l.contains('urgent')) {
-      return isBusiness ? (lang == 'it' ? 'la scadenza' : 'the deadline') : (lang == 'it' ? 'i tempi' : 'timing');
+    if (l.contains('deadline') ||
+        l.contains('scadenza') ||
+        l.contains('urgent')) {
+      return isBusiness
+          ? (lang == 'it' ? 'la scadenza' : 'the deadline')
+          : (lang == 'it' ? 'i tempi' : 'timing');
     }
-    if (l.contains('client') || l.contains('cliente') || l.contains('partner')) {
-      return isBusiness ? (lang == 'it' ? 'il cliente' : 'the client') : (lang == 'it' ? 'la persona' : 'the person');
+    if (l.contains('client') ||
+        l.contains('cliente') ||
+        l.contains('partner')) {
+      return isBusiness
+          ? (lang == 'it' ? 'il cliente' : 'the client')
+          : (lang == 'it' ? 'la persona' : 'the person');
     }
     if (l.contains('support') || l.contains('ticket') || l.contains('bug')) {
-      return isBusiness ? (lang == 'it' ? 'il supporto' : 'support') : (lang == 'it' ? 'il problema' : 'the issue');
+      return isBusiness
+          ? (lang == 'it' ? 'il supporto' : 'support')
+          : (lang == 'it' ? 'il problema' : 'the issue');
     }
     if (l.contains('present') || l.contains('slide') || l.contains('deck')) {
-      return isBusiness ? (lang == 'it' ? 'la presentazione' : 'the deck') : (lang == 'it' ? 'il materiale' : 'the material');
+      return isBusiness
+          ? (lang == 'it' ? 'la presentazione' : 'the deck')
+          : (lang == 'it' ? 'il materiale' : 'the material');
     }
     if (l.contains('viaggio') || l.contains('flight') || l.contains('hotel')) {
-      return isBusiness ? (lang == 'it' ? 'la trasferta' : 'the trip') : (lang == 'it' ? 'il viaggio' : 'the trip');
+      return isBusiness
+          ? (lang == 'it' ? 'la trasferta' : 'the trip')
+          : (lang == 'it' ? 'il viaggio' : 'the trip');
     }
     if (l.contains('spesa') || l.contains('cena') || l.contains('pranzo')) {
-      return isBusiness ? (lang == 'it' ? 'le note spese' : 'expenses') : (lang == 'it' ? 'il programma' : 'the plan');
+      return isBusiness
+          ? (lang == 'it' ? 'le note spese' : 'expenses')
+          : (lang == 'it' ? 'il programma' : 'the plan');
     }
     if (l.contains('family') || l.contains('famiglia') || l.contains('casa')) {
-      return isBusiness ? (lang == 'it' ? 'l’agenda' : 'the agenda') : (lang == 'it' ? 'la casa' : 'home');
+      return isBusiness
+          ? (lang == 'it' ? 'l’agenda' : 'the agenda')
+          : (lang == 'it' ? 'la casa' : 'home');
     }
     if (l.contains('meeting') || l.contains('riun') || l.contains('call')) {
-      return isBusiness ? (lang == 'it' ? 'la riunione' : 'the meeting') : (lang == 'it' ? 'l’organizzazione' : 'the plan');
+      return isBusiness
+          ? (lang == 'it' ? 'la riunione' : 'the meeting')
+          : (lang == 'it' ? 'l’organizzazione' : 'the plan');
     }
     if (l.contains('doc') || l.contains('file') || l.contains('report')) {
-      return isBusiness ? (lang == 'it' ? 'il documento' : 'the document') : (lang == 'it' ? 'quel file' : 'that file');
+      return isBusiness
+          ? (lang == 'it' ? 'il documento' : 'the document')
+          : (lang == 'it' ? 'quel file' : 'that file');
     }
     if (l.contains('pag') || l.contains('invoice') || l.contains('fattur')) {
-      return isBusiness ? (lang == 'it' ? 'la parte amministrativa' : 'billing') : (lang == 'it' ? 'i conti' : 'payments');
+      return isBusiness
+          ? (lang == 'it' ? 'la parte amministrativa' : 'billing')
+          : (lang == 'it' ? 'i conti' : 'payments');
     }
     if (l.contains('sped') || l.contains('delivery') || l.contains('ordine')) {
-      return isBusiness ? (lang == 'it' ? 'la consegna' : 'delivery') : (lang == 'it' ? 'l’ordine' : 'the order');
+      return isBusiness
+          ? (lang == 'it' ? 'la consegna' : 'delivery')
+          : (lang == 'it' ? 'l’ordine' : 'the order');
     }
 
     if (isBusiness) return lang == 'it' ? 'la pratica' : 'the task';
@@ -338,9 +415,11 @@ class CoverAiService {
     required String lang,
   }) {
     final members = groupMembers ?? const [];
-    final others = members.where((n) => n.trim().isNotEmpty).toList(growable: false);
+    final others =
+        members.where((n) => n.trim().isNotEmpty).toList(growable: false);
     if (others.isNotEmpty) {
-      return others[_hash(conversationId + others.length.toString()) % others.length];
+      return others[
+          _hash(conversationId + others.length.toString()) % others.length];
     }
     final c = (contactName ?? '').trim();
     if (c.isNotEmpty) return c;

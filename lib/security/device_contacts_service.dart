@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter_contacts/flutter_contacts.dart' as fc;
 import 'package:flutter/foundation.dart';
 
 import '../data/local_storage.dart';
@@ -34,8 +35,8 @@ class DeviceContact {
 }
 
 /// Cross-platform service:
-/// - Windows/Web: demo list (no permission)
-/// - Mobile: per ora demo list (integrazione reale in una V successiva)
+/// - Android/iOS: real contacts via flutter_contacts
+/// - Desktop/Web: demo list (no permission)
 class DeviceContactsService {
   static final DeviceContactsService _instance =
       DeviceContactsService._internal();
@@ -47,13 +48,56 @@ class DeviceContactsService {
   // Cache in-memory per lookup veloce
   List<DeviceContact>? _cache;
 
-  /// (Demo) su desktop/web non chiediamo permessi: la UI deve rimanere stabile.
+  /// On desktop/web no permission is required.
   Future<bool> requestPermissionIfNeeded() async {
-    return true;
+    if (!_isMobileSupported) return true;
+    try {
+      final granted = await fc.FlutterContacts.requestPermission(readonly: true);
+      return granted;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Ritorna lista contatti disponibile per selezione onboarding.
   Future<List<DeviceContact>> fetchContacts() async {
+    if (_isMobileSupported) {
+      try {
+        final granted = await requestPermissionIfNeeded();
+        if (!granted) return const <DeviceContact>[];
+
+        final rows = await fc.FlutterContacts.getContacts(
+          withProperties: true,
+          withPhoto: false,
+          withThumbnail: false,
+          withGroups: false,
+          withAccounts: false,
+        );
+
+        final out = <DeviceContact>[];
+        for (final r in rows) {
+          final display = r.displayName.trim().isEmpty
+              ? '${r.name.first.trim()} ${r.name.last.trim()}'.trim()
+              : r.displayName.trim();
+          final phone = r.phones.isNotEmpty ? r.phones.first.number.trim() : '';
+          if (display.isEmpty && phone.isEmpty) continue;
+          out.add(
+            DeviceContact(
+              id: r.id,
+              displayName: display.isEmpty ? 'Contact' : display,
+              phone: phone,
+              isInAddressBook: true,
+            ),
+          );
+        }
+
+        _cache = out;
+        return out;
+      } catch (_) {
+        return const <DeviceContact>[];
+      }
+    }
+
     // Per ora: lista demo valida su tutte le piattaforme.
     // Nota: id non numerico, phone simulato.
     const demo = <DeviceContact>[
@@ -138,5 +182,11 @@ class DeviceContactsService {
   /// (Helper) Se un phone non è in rubrica → per default NON è hidden.
   static bool defaultHiddenForNotInAddressBook(bool isInAddressBook) {
     return isInAddressBook;
+  }
+
+  bool get _isMobileSupported {
+    if (kIsWeb) return false;
+    final p = defaultTargetPlatform;
+    return p == TargetPlatform.android || p == TargetPlatform.iOS;
   }
 }

@@ -30,7 +30,7 @@ class BubbleUnlockPattern {
         if (x == null || y == null) continue;
         pts.add(Offset(x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)));
       }
-      return BubbleUnlockPattern(const [], path: pts);
+      return BubbleUnlockPattern(_deriveSequence(pts), path: pts);
     }
     final parts =
         trimmed.split(',').map((e) => int.tryParse(e.trim()) ?? 0).toList();
@@ -39,7 +39,8 @@ class BubbleUnlockPattern {
   }
 
   static Future<void> save(List<int> sequence) async {
-    final cleaned = sequence.where((v) => v >= 1 && v <= 9).toList(growable: false);
+    final cleaned =
+        sequence.where((v) => v >= 1 && v <= 9).toList(growable: false);
     await LocalStorage.setString(_kPattern, cleaned.join(','));
   }
 
@@ -47,8 +48,26 @@ class BubbleUnlockPattern {
     final cleaned = path
         .map((p) => Offset(p.dx.clamp(0.0, 1.0), p.dy.clamp(0.0, 1.0)))
         .toList(growable: false);
-    final encoded = cleaned.map((p) => '${p.dx.toStringAsFixed(4)},${p.dy.toStringAsFixed(4)}').join(';');
+    final encoded = cleaned
+        .map((p) => '${p.dx.toStringAsFixed(4)},${p.dy.toStringAsFixed(4)}')
+        .join(';');
     await LocalStorage.setString(_kPattern, 'g:$encoded');
+  }
+
+  static List<int> _deriveSequence(List<Offset> path) {
+    if (path.isEmpty) return const <int>[];
+    final out = <int>[];
+    int? last;
+    for (final p in path) {
+      final col = (p.dx * 3).floor().clamp(0, 2);
+      final row = (p.dy * 3).floor().clamp(0, 2);
+      final cell = row * 3 + col + 1;
+      if (cell != last) {
+        out.add(cell);
+        last = cell;
+      }
+    }
+    return out;
   }
 
   static Future<void> clear() async {

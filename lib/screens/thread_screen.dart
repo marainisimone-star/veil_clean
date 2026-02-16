@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -24,10 +25,12 @@ import '../models/conversation.dart';
 import '../models/group_member.dart';
 import '../models/message.dart';
 import '../security/secure_gate.dart';
+import '../security/biometric_auth_service.dart';
 import '../security/bubble_unlock_pattern.dart';
 import '../security/unlock_profile.dart';
 import '../security/unlock_service.dart';
 import '../services/attachment_store.dart';
+import '../services/cover_ai_service.dart';
 import '../services/draft_store.dart';
 import '../services/external_link_service.dart';
 import '../widgets/background_scaffold.dart';
@@ -49,7 +52,8 @@ class ThreadScreen extends StatefulWidget {
   State<ThreadScreen> createState() => _ThreadScreenState();
 }
 
-class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver {
+class _ThreadScreenState extends State<ThreadScreen>
+    with WidgetsBindingObserver {
   final msgs.MessageRepository _repo = msgs.MessageRepository();
   final _unlock = UnlockService();
   final convs.ConversationStore _convs = convs.ConversationStore();
@@ -68,6 +72,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
   DateTime? _threadUnlockedUntil;
   final Map<String, String> _realCacheByMsgId = {}; // msgId -> real text
+  bool _signalUnlockTriggered = false;
 
   int? _messageTtlMinutes;
   bool _conversationHidden = false;
@@ -90,13 +95,21 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   final bool _authUiOpen = false;
   bool _hiddenPanelOpen = false;
 
+  static const double _pullTriggerDistance = 72;
   double _pullDistance = 0;
   bool _pullTriggered = false;
   Timer? _pullWheelReset;
 
   AttachmentRef? _pendingAttachment;
-  bool _sendHiddenNext = false;
   bool _sendingComposer = false;
+  bool _conversationCovert = true;
+  final Set<String> _optimisticMessageIds = <String>{};
+  final Map<String, _FailedOutgoing> _failedOutgoingByMsgId =
+      <String, _FailedOutgoing>{};
+  bool _networkLikelyOffline = false;
+  Timer? _networkProbeTimer;
+  bool _autoRetryInFlight = false;
+  DateTime? _lastAutoRetryAt;
 
   Timer? _scrollDebounce;
   String? _ownerName;
@@ -126,6 +139,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     _loadThreadContact();
     _subscribeLive();
     _subscribeRemote();
+    _startNetworkMonitoring();
   }
 
   @override
@@ -144,17 +158,20 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     _bubblePatternTimer?.cancel();
     _scrollDebounce?.cancel();
     _pullWheelReset?.cancel();
+    _networkProbeTimer?.cancel();
 
     super.dispose();
   }
 
   Future<void> _loadConversationMeta() async {
     final c = await _convs.getById(widget.conversation.id);
+    final covert = await _repo.isConversationCovertMode(widget.conversation.id);
     if (!mounted) return;
     setState(() {
       _messageTtlMinutes = c?.messageTtlMinutes;
       _conversationHidden = c?.isHidden ?? false;
       _isGroup = c?.isGroup == true;
+      _conversationCovert = covert;
     });
     if (c?.isGroup == true) {
       await _loadMemberContacts(c?.groupMembers ?? const []);
@@ -198,6 +215,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
         ..addAll(next);
     });
   }
+
   Future<void> _loadUnlockProfile() async {
     final profile = await UnlockProfile.load();
     if (!mounted) return;
@@ -216,12 +234,14 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     if (!mounted) return;
     setState(() {
       _ownerName = (name == null || name.trim().isEmpty) ? null : name.trim();
-      _ownerPhotoB64 = (photo == null || photo.trim().isEmpty) ? null : photo.trim();
+      _ownerPhotoB64 =
+          (photo == null || photo.trim().isEmpty) ? null : photo.trim();
     });
   }
 
   Future<void> _loadDraft() async {
-    final draft = await DraftStore.I.loadDraft(conversationId: widget.conversation.id);
+    final draft =
+        await DraftStore.I.loadDraft(conversationId: widget.conversation.id);
     if (!mounted) return;
     if (draft == null || draft.trim().isEmpty) return;
 
@@ -279,6 +299,70 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       if (_hiddenPanelOpen && mounted) {
         Navigator.of(context).maybePop();
       }
+      return;
+    }
+
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_probeNetworkAndRecover());
+    }
+  }
+
+  void _startNetworkMonitoring() {
+    _networkProbeTimer?.cancel();
+    unawaited(_probeNetworkAndRecover());
+    _networkProbeTimer = Timer.periodic(
+      const Duration(seconds: 6),
+      (_) => unawaited(_probeNetworkAndRecover()),
+    );
+  }
+
+  Future<void> _probeNetworkAndRecover() async {
+    final online = await _isNetworkLikelyOnline();
+    if (!mounted) return;
+    if (_networkLikelyOffline == online) {
+      setState(() => _networkLikelyOffline = !online);
+    }
+    if (!online) return;
+    await _retryFailedMessagesAuto();
+  }
+
+  Future<bool> _isNetworkLikelyOnline() async {
+    Future<bool> host(String value) async {
+      try {
+        final r = await InternetAddress.lookup(value)
+            .timeout(const Duration(seconds: 2));
+        return r.isNotEmpty && r.first.rawAddress.isNotEmpty;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    // Firestore host first (what we use), then generic fallback.
+    if (await host('firestore.googleapis.com')) return true;
+    return host('google.com');
+  }
+
+  Future<void> _retryFailedMessagesAuto() async {
+    if (_autoRetryInFlight) return;
+    final failed = _messages
+        .where((m) => m.status == 'failed' && _failedOutgoingByMsgId[m.id] != null)
+        .toList(growable: false);
+    if (failed.isEmpty) return;
+
+    final last = _lastAutoRetryAt;
+    if (last != null &&
+        DateTime.now().difference(last) < const Duration(seconds: 2)) {
+      return;
+    }
+
+    _autoRetryInFlight = true;
+    _lastAutoRetryAt = DateTime.now();
+    try {
+      for (final m in failed.take(3)) {
+        await _retryFailedMessage(m, silent: true);
+      }
+    } finally {
+      _autoRetryInFlight = false;
     }
   }
 
@@ -318,6 +402,20 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
       setState(() {
         if (event.type == MessageEventType.added) {
+          if (event.message.isMe && _optimisticMessageIds.isNotEmpty) {
+            final optimistic = _messages
+                .where((m) => _optimisticMessageIds.contains(m.id))
+                .toList(growable: false)
+              ..sort((a, b) => a.timestamp.compareTo(b.timestamp));
+            if (optimistic.isNotEmpty) {
+              final removeId = optimistic.first.id;
+              _optimisticMessageIds.remove(removeId);
+              _failedOutgoingByMsgId.remove(removeId);
+              _messages = _messages
+                  .where((m) => m.id != removeId)
+                  .toList(growable: false);
+            }
+          }
           _messages = [..._messages, event.message];
         } else {
           _messages = _messages
@@ -327,8 +425,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       });
 
       if (_threadUnlocked && event.type == MessageEventType.added) {
-        await _prefetchRealForMessage(event.message);
-        if (mounted) setState(() {});
+        await _prefetchRealForMessage(event.message, notify: true);
       }
 
       _scheduleScrollToBottom();
@@ -336,9 +433,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   }
 
   Future<void> _subscribeRemote() async {
-    final firebaseSupported = Platform.isAndroid ||
-        Platform.isIOS ||
-        Platform.isMacOS;
+    final firebaseSupported =
+        Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
     if (!firebaseSupported) return;
 
     await FirebaseBackend.I.init();
@@ -395,7 +491,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       }
     }
 
-    final att = await AttachmentStore.importFromPicker(conversationId: widget.conversation.id);
+    final att = await AttachmentStore.importFromPicker(
+        conversationId: widget.conversation.id);
     if (!mounted) return;
     if (att == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -607,7 +704,13 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
   Future<void> _pickPhotoFromGallery() async {
     try {
-      final xf = await _imagePicker.pickImage(source: ImageSource.gallery);
+      final xf = await _imagePicker.pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 85,
+        requestFullMetadata: false,
+      );
       if (xf == null) return;
       final bytes = await xf.readAsBytes();
       final name = _xFileName(xf, fallback: 'photo.jpg');
@@ -624,19 +727,29 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     try {
       bool supported = Platform.isAndroid || Platform.isIOS;
       try {
-        supported = supported && _imagePicker.supportsImageSource(ImageSource.camera);
+        supported =
+            supported && _imagePicker.supportsImageSource(ImageSource.camera);
       } catch (_) {}
 
       if (!supported) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Camera not supported here. Picking from gallery instead.')),
+          const SnackBar(
+              content: Text(
+                  'Camera not supported here. Picking from gallery instead.')),
         );
         await _pickPhotoFromGallery();
         return;
       }
 
-      final xf = await _imagePicker.pickImage(source: ImageSource.camera);
+      final xf = await _imagePicker.pickImage(
+        source: ImageSource.camera,
+        preferredCameraDevice: CameraDevice.rear,
+        maxWidth: 1920,
+        maxHeight: 1920,
+        imageQuality: 85,
+        requestFullMetadata: false,
+      );
       if (xf == null) return;
       final bytes = await xf.readAsBytes();
       final name = _xFileName(xf, fallback: 'photo.jpg');
@@ -654,7 +767,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       if (Platform.isWindows || Platform.isLinux) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Location is not supported on desktop.')),
+          const SnackBar(
+              content: Text('Location is not supported on desktop.')),
         );
         return;
       }
@@ -816,8 +930,9 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
             final filtered = filter.trim().isEmpty
                 ? sorted
                 : sorted
-                    .where((c) =>
-                        _displayNameForAppContact(c).toLowerCase().contains(filter.toLowerCase()))
+                    .where((c) => _displayNameForAppContact(c)
+                        .toLowerCase()
+                        .contains(filter.toLowerCase()))
                     .toList(growable: false);
             return AlertDialog(
               title: const Text('Pick a contact'),
@@ -840,7 +955,9 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                           final c = filtered[i];
                           final displayName = _displayNameForAppContact(c);
                           return ListTile(
-                            title: Text(displayName.isNotEmpty ? displayName : '(No name)'),
+                            title: Text(displayName.isNotEmpty
+                                ? displayName
+                                : '(No name)'),
                             onTap: () => Navigator.pop(ctx, c),
                           );
                         },
@@ -941,7 +1058,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     if (!mounted) return;
     final time = await showTimePicker(
       context: context,
-      initialTime: TimeOfDay.fromDateTime(DateTime.now().add(const Duration(minutes: 30))),
+      initialTime: TimeOfDay.fromDateTime(
+          DateTime.now().add(const Duration(minutes: 30))),
     );
     if (time == null) return;
 
@@ -950,11 +1068,14 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     if (title == null || title.trim().isEmpty) return;
 
     if (!mounted) return;
-    final location = await _promptTextInput(title: 'Location (optional)', hint: 'Location');
+    final location =
+        await _promptTextInput(title: 'Location (optional)', hint: 'Location');
     if (!mounted) return;
-    final notes = await _promptTextInput(title: 'Notes (optional)', hint: 'Notes');
+    final notes =
+        await _promptTextInput(title: 'Notes (optional)', hint: 'Notes');
 
-    final start = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    final start =
+        DateTime(date.year, date.month, date.day, time.hour, time.minute);
     final end = start.add(const Duration(hours: 1));
 
     final ics = _buildIcsEvent(
@@ -965,7 +1086,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       notes: (notes ?? '').trim(),
     );
 
-    final fileName = _safeFileName('event_${_timestampSlug(start)}.ics', fallback: 'event.ics');
+    final fileName = _safeFileName('event_${_timestampSlug(start)}.ics',
+        fallback: 'event.ics');
     await _attachBytes(
       bytes: utf8.encode(ics),
       fileName: fileName,
@@ -1077,51 +1199,94 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     final att = _pendingAttachment;
 
     if (text.isEmpty && att == null) return;
+    FocusManager.instance.primaryFocus?.unfocus();
 
-    String? coverOverride;
-    if (text.isNotEmpty) {
-      final isCovert = await _repo.isConversationCovertMode(widget.conversation.id);
-      if (isCovert) {
-        final preview = await _repo.previewOutgoingCover(
-          conversationId: widget.conversation.id,
-          realText: text,
-        );
+    final isCovert =
+        await _repo.isConversationCovertMode(widget.conversation.id);
+
+    if (text.isNotEmpty && isCovert) {
+      final detected = CoverAiService.I.detectLanguage(text);
+      final likelyNonsense = _isLikelyNonsenseText(text);
+      if (detected == 'unknown' || likelyNonsense) {
         if (!mounted) return;
-        if (preview != null && preview.trim().isNotEmpty) {
-          final confirmed = await _confirmDisplayedPreview(
-            originalText: text,
-            suggestedDisplayedText: preview,
-          );
-          if (!mounted) return;
-          if (confirmed == null) {
-            return;
-          }
-          coverOverride = confirmed.trim().isEmpty ? preview.trim() : confirmed.trim();
-        }
+        final proceed = await _confirmUnclearCovertText();
+        if (!mounted) return;
+        if (!proceed) return;
       }
     }
 
-    final hiddenOverride = _sendHiddenNext;
+    String? coverOverride;
+    if (text.isNotEmpty && isCovert) {
+      final preview = await _repo.previewOutgoingCover(
+        conversationId: widget.conversation.id,
+        realText: text,
+      );
+      if (!mounted) return;
+      if (preview != null && preview.trim().isNotEmpty) {
+        final confirmed = await _confirmDisplayedPreview(
+          originalText: text,
+          suggestedDisplayedText: preview,
+        );
+        if (!mounted) return;
+        if (confirmed == null) {
+          return;
+        }
+        coverOverride =
+            confirmed.trim().isEmpty ? preview.trim() : confirmed.trim();
+      }
+    }
 
+    final optimisticId =
+        'tmp_${DateTime.now().microsecondsSinceEpoch}_${_messages.length}';
+    final optimisticCover = isCovert
+        ? ((coverOverride ?? '').trim().isEmpty ? 'Sending...' : coverOverride!)
+        : (text.trim().isNotEmpty ? text.trim() : '');
     setState(() {
       _sendingComposer = true;
+      _optimisticMessageIds.add(optimisticId);
+      _messages = [
+        ..._messages,
+        Message(
+          id: optimisticId,
+          conversationId: widget.conversation.id,
+          coverText: optimisticCover,
+          real: null,
+          mode: isCovert ? MessageContentMode.dual : MessageContentMode.plain,
+          isMe: true,
+          timestamp: DateTime.now(),
+          status: 'sending',
+          attachment: att,
+          authorId: _isGroup ? 'me' : null,
+          authorName: _isGroup ? 'You' : null,
+        ),
+      ];
     });
+    _scheduleScrollToBottom();
     _composerCtrl.clear();
     setState(() {
       _pendingAttachment = null;
-      _sendHiddenNext = false;
     });
+    _failedOutgoingByMsgId[optimisticId] = _FailedOutgoing(
+      text: text,
+      attachment: att,
+      coverOverride: coverOverride,
+    );
     await DraftStore.I.clearDraft(conversationId: widget.conversation.id);
 
     try {
-      await _repo.sendMessage(
-        conversationId: widget.conversation.id,
-        text: text,
-        isMe: true,
-        attachmentRef: att,
-        hiddenOverride: hiddenOverride,
-        coverOverride: coverOverride,
-      );
+      await _repo
+          .sendMessage(
+            conversationId: widget.conversation.id,
+            text: text,
+            isMe: true,
+            attachmentRef: att,
+            coverOverride: coverOverride,
+          )
+          .timeout(const Duration(seconds: 12));
+      _failedOutgoingByMsgId.remove(optimisticId);
+      if (_networkLikelyOffline && mounted) {
+        setState(() => _networkLikelyOffline = false);
+      }
 
       final latest = await _repo.getMessages(widget.conversation.id);
       if (latest.isNotEmpty) {
@@ -1136,6 +1301,31 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
         );
       }
     } catch (_) {
+      if (mounted) {
+        setState(() => _networkLikelyOffline = true);
+      }
+      if (mounted) {
+        setState(() {
+          _messages = _messages
+              .map((m) => m.id == optimisticId
+                  ? m.copyWith(status: 'failed')
+                  : m)
+              .toList(growable: false);
+          _optimisticMessageIds.remove(optimisticId);
+          if (_composerCtrl.text.trim().isEmpty) {
+            _composerCtrl.text = text;
+            _composerCtrl.selection =
+                TextSelection.collapsed(offset: _composerCtrl.text.length);
+          }
+          _pendingAttachment ??= att;
+        });
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+            content: Text('Could not send message. Check connection and retry.'),
+          ),
+        );
+      }
+      unawaited(_probeNetworkAndRecover());
     } finally {
       if (mounted) {
         setState(() {
@@ -1143,6 +1333,57 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
         });
       }
     }
+  }
+
+  Future<bool> _confirmUnclearCovertText() async {
+    final lang = Localizations.localeOf(context).languageCode.toLowerCase();
+    final isIt = lang.startsWith('it');
+    final title = isIt ? 'Testo poco comprensibile' : 'Unclear message text';
+    final body = isIt
+        ? 'Il sistema non riconosce con affidabilita la lingua del messaggio. Puoi riformulare oppure inviare comunque.'
+        : 'The system cannot reliably detect the message language. You can rephrase or send it anyway.';
+    final rewriteLabel = isIt ? 'Riformula' : 'Rephrase';
+    final sendAnywayLabel = isIt ? 'Invia comunque' : 'Send anyway';
+    final proceed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(rewriteLabel),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(sendAnywayLabel),
+          ),
+        ],
+      ),
+    );
+    return proceed == true;
+  }
+
+  bool _isLikelyNonsenseText(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return false;
+    final words = RegExp(r"[A-Za-zÀ-ÿ']+")
+        .allMatches(trimmed)
+        .map((m) => m.group(0)!)
+        .toList(growable: false);
+    if (words.isEmpty) return true;
+    final longRuns = RegExp(r'[bcdfghjklmnpqrstvwxyz]{6,}', caseSensitive: false)
+        .hasMatch(trimmed.replaceAll(RegExp(r'[^A-Za-z]'), ''));
+    final hasVeryLong = words.any((w) => w.length >= 14);
+    final vowelPoorWords = words
+        .where((w) => w.length >= 7)
+        .where((w) =>
+            RegExp(r'[aeiouàèéìòù]', caseSensitive: false)
+                    .allMatches(w)
+                    .length <=
+                1)
+        .length;
+    return longRuns || hasVeryLong || vowelPoorWords >= 2;
   }
 
   Future<String?> _confirmDisplayedPreview({
@@ -1201,6 +1442,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       ctrl.dispose();
     }
   }
+
   void _scheduleScrollToBottom() {
     _scrollDebounce?.cancel();
     _scrollDebounce = Timer(const Duration(milliseconds: 120), _scrollToBottom);
@@ -1208,7 +1450,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
   void _scrollToBottom() {
     if (!_scrollController.hasClients) return;
-    if (_scrollController.position.userScrollDirection != ScrollDirection.idle) {
+    if (_scrollController.position.userScrollDirection !=
+        ScrollDirection.idle) {
       return;
     }
     _scrollController.animateTo(
@@ -1218,26 +1461,55 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     );
   }
 
-  Future<void> _prefetchRealForMessage(Message m) async {
-    if (_realCacheByMsgId.containsKey(m.id)) return;
+  Future<bool> _prefetchRealForMessage(Message m, {bool notify = false}) async {
+    if (_realCacheByMsgId.containsKey(m.id)) return false;
 
     try {
-      final clear = await _repo.revealRealText(m);
+      final clear = await _repo
+          .revealRealText(m)
+          .timeout(const Duration(milliseconds: 900), onTimeout: () => null);
       final out = (clear ?? '').trim();
-      if (out.isEmpty) return;
+      if (out.isEmpty) return false;
       _realCacheByMsgId[m.id] = out;
+      if (notify && mounted) {
+        setState(() {});
+      }
+      return true;
     } catch (_) {}
+    return false;
   }
 
-  Future<void> _prefetchAllReal() async {
-    for (final m in _messages) {
-      await _prefetchRealForMessage(m);
+  Future<void> _prefetchAllReal({bool notify = false}) async {
+    final snapshot = List<Message>.from(_messages);
+    if (snapshot.isEmpty) return;
+
+    // Prioritize recent bubbles and decrypt them in parallel for faster reveal.
+    final hotCount = snapshot.length < 12 ? snapshot.length : 12;
+    final start = snapshot.length - hotCount;
+    final hot = snapshot.sublist(start);
+    await Future.wait(
+      hot.map((m) => _prefetchRealForMessage(m, notify: false)),
+    );
+    if (notify && mounted) {
+      setState(() {});
     }
+
+    // Continue older messages in background without blocking UI transition.
+    final cold = snapshot.sublist(0, start);
+    unawaited(() async {
+      for (final m in cold) {
+        await _prefetchRealForMessage(m, notify: false);
+      }
+      if (notify && mounted) {
+        setState(() {});
+      }
+    }());
   }
 
   Future<void> _startCall({required bool video}) async {
     final room = 'veil_${widget.conversation.id}';
-    final displayName = (_ownerName ?? '').trim().isEmpty ? 'Veil User' : _ownerName!.trim();
+    final displayName =
+        (_ownerName ?? '').trim().isEmpty ? 'Veil User' : _ownerName!.trim();
     final url = 'https://meet.jit.si/$room';
 
     if (!(Platform.isAndroid || Platform.isIOS)) {
@@ -1272,35 +1544,44 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     }
   }
 
-  Future<void> _unlockWholeThread({Duration ttl = const Duration(minutes: 5)}) async {
+  Future<void> _unlockWholeThread(
+      {Duration ttl = const Duration(minutes: 5)}) async {
     SecureGate.unlockSession();
     SecureGate.unlockConversation(widget.conversation.id);
-
-    await _unlock.unlockConversation(widget.conversation.id);
-
     _threadUnlockedUntil = DateTime.now().add(ttl);
+    if (mounted) {
+      setState(() {});
+    }
 
-    await _prefetchAllReal();
-    await _loadDraft();
+    unawaited(() async {
+      try {
+        await _unlock.unlockConversation(widget.conversation.id);
+      } catch (_) {}
+    }());
 
-    if (!mounted) return;
-
-    setState(() {});
-    await _reload();
+    unawaited(_loadDraft());
+    unawaited(() async {
+      await _prefetchAllReal(notify: true);
+    }());
   }
 
   Future<void> _lockWholeThreadNow() async {
-    try {
-      await _unlock.lockConversation(widget.conversation.id);
-    } catch (_) {}
-
     SecureGate.lockConversation(widget.conversation.id);
 
     _threadUnlockedUntil = null;
+    _signalUnlockTriggered = false;
     _realCacheByMsgId.clear();
+    _failedOutgoingByMsgId.clear();
 
-    if (!mounted) return;
-    setState(() {});
+    if (mounted) {
+      setState(() {});
+    }
+
+    unawaited(() async {
+      try {
+        await _unlock.lockConversation(widget.conversation.id);
+      } catch (_) {}
+    }());
   }
 
   String _displayText(Message m) {
@@ -1367,7 +1648,6 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   void _onBubblePatternInput(Offset localPos, BuildContext ctx) {
     if (!_bubbleUnlockPattern.isSet) return;
     if (_threadUnlocked) return;
-    if (_bubbleUnlockPattern.isGesture) return;
 
     final box = ctx.findRenderObject() as RenderBox?;
     if (box == null) return;
@@ -1381,7 +1661,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     final lastCell = _lastPatternCell;
     final lastAt = _lastPatternAt;
     final sameCell = lastCell == cell;
-    final tooSoon = lastAt != null && now.difference(lastAt).inMilliseconds < 140;
+    final tooSoon =
+        lastAt != null && now.difference(lastAt).inMilliseconds < 140;
 
     if (!sameCell || !tooSoon) {
       _bubblePatternInput.add(cell);
@@ -1403,7 +1684,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       _bubblePatternInput.clear();
       _bubblePatternTimer?.cancel();
       _bubblePatternTimer = null;
-      _unlockWholeThread(ttl: const Duration(minutes: 5));
+      _triggerSignalUnlock();
     }
   }
 
@@ -1423,11 +1704,28 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   void _onBubbleGestureEnd() {
     if (!_bubbleUnlockPattern.isGesture) return;
     if (_threadUnlocked) return;
-    if (_bubbleGestureInput.length < 6) return;
+    if (_bubbleGestureInput.length < 3) return;
     if (_matchGesture(_bubbleUnlockPattern.path, _bubbleGestureInput)) {
       _bubbleGestureInput.clear();
-      _unlockWholeThread(ttl: const Duration(minutes: 5));
+      _triggerSignalUnlock();
     }
+  }
+
+  void _onThreadAreaSignalDown(Offset localPos, BuildContext ctx) {
+    if (_hiddenPanelOpen || _authUiOpen) return;
+    _onBubblePatternInput(localPos, ctx);
+    _onBubbleGestureStart(localPos, ctx);
+  }
+
+  void _onThreadAreaSignalMove(Offset localPos, BuildContext ctx) {
+    if (_hiddenPanelOpen || _authUiOpen) return;
+    _onBubblePatternInput(localPos, ctx);
+    _onBubbleGestureUpdate(localPos, ctx);
+  }
+
+  void _onThreadAreaSignalUp() {
+    if (_hiddenPanelOpen || _authUiOpen) return;
+    _onBubbleGestureEnd();
   }
 
   void _addGesturePoint(Offset localPos, BuildContext ctx) {
@@ -1468,7 +1766,23 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       sum += sqrt(dx * dx + dy * dy);
     }
     final avg = sum / aa.length;
-    return avg < 0.12;
+    return avg < 0.24;
+  }
+
+  void _triggerSignalUnlock() {
+    if (_signalUnlockTriggered || _threadUnlocked) return;
+    _signalUnlockTriggered = true;
+    _unlockWholeThread(ttl: const Duration(minutes: 5));
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.showSnackBar(
+      const SnackBar(
+        content: Text('Signal received'),
+        duration: Duration(milliseconds: 600),
+      ),
+    );
+    Future<void>.delayed(const Duration(milliseconds: 900), () {
+      _signalUnlockTriggered = false;
+    });
   }
 
   List<Offset> _resampleGesture(List<Offset> pts, int count) {
@@ -1538,8 +1852,12 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
           title: const Text('Delete message?'),
           content: const Text('This will remove this bubble.'),
           actions: [
-            TextButton(onPressed: () => Navigator.pop(dctx, false), child: const Text('Cancel')),
-            TextButton(onPressed: () => Navigator.pop(dctx, true), child: const Text('Delete')),
+            TextButton(
+                onPressed: () => Navigator.pop(dctx, false),
+                child: const Text('Cancel')),
+            TextButton(
+                onPressed: () => Navigator.pop(dctx, true),
+                child: const Text('Delete')),
           ],
         ),
       ),
@@ -1547,8 +1865,62 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
     if (ok != true) return;
 
-    await _repo.deleteMessage(conversationId: widget.conversation.id, messageId: m.id);
+    await _repo.deleteMessage(
+        conversationId: widget.conversation.id, messageId: m.id);
     await _reload();
+  }
+
+  Future<void> _retryFailedMessage(Message failed, {bool silent = false}) async {
+    final payload = _failedOutgoingByMsgId[failed.id];
+    if (payload == null) {
+      if (!silent) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('Retry data not available. Send again.')),
+        );
+      }
+      return;
+    }
+
+    setState(() {
+      _messages = _messages
+          .map((m) => m.id == failed.id ? m.copyWith(status: 'sending') : m)
+          .toList(growable: false);
+    });
+    try {
+      await _repo
+          .sendMessage(
+            conversationId: widget.conversation.id,
+            text: payload.text,
+            isMe: true,
+            attachmentRef: payload.attachment,
+            coverOverride: payload.coverOverride,
+          )
+          .timeout(const Duration(seconds: 12));
+      if (mounted) {
+        setState(() {
+          _messages = _messages
+              .where((m) => m.id != failed.id)
+              .toList(growable: false);
+          _networkLikelyOffline = false;
+        });
+      }
+      _failedOutgoingByMsgId.remove(failed.id);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _messages = _messages
+              .map((m) => m.id == failed.id ? m.copyWith(status: 'failed') : m)
+              .toList(growable: false);
+          _networkLikelyOffline = true;
+        });
+      }
+      if (!mounted) return;
+      if (!silent) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(content: Text('Retry failed. Check connection.')),
+        );
+      }
+    }
   }
 
   Future<void> _openManageMembers() async {
@@ -1558,7 +1930,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
 
     final members = List<GroupMember>.from(c.groupMembers);
     if (members.every((m) => m.id != 'me')) {
-      members.insert(0, const GroupMember(id: 'me', name: 'You', isAdmin: true));
+      members.insert(
+          0, const GroupMember(id: 'me', name: 'You', isAdmin: true));
     }
 
     final contacts = await ContactRepository().getAll();
@@ -1598,7 +1971,9 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                 members.add(
                   GroupMember(
                     id: id,
-                    name: c.coverName.trim().isEmpty ? 'Contact' : c.coverName.trim(),
+                    name: c.coverName.trim().isEmpty
+                        ? 'Contact'
+                        : c.coverName.trim(),
                     isAdmin: false,
                   ),
                 );
@@ -1615,7 +1990,9 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                     final name = c.coverName.toLowerCase();
                     final phone = (c.phone ?? '').toLowerCase();
                     final real = (c.realName ?? '').toLowerCase();
-                    return name.contains(q) || phone.contains(q) || real.contains(q);
+                    return name.contains(q) ||
+                        phone.contains(q) ||
+                        real.contains(q);
                   }).toList(growable: false);
 
             return MediaQuery.removeViewInsets(
@@ -1633,87 +2010,102 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Current members',
-                            style: TextStyle(color: Colors.black.withAlpha((0.55 * 255).round())),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              'Current members',
+                              style: TextStyle(
+                                  color: Colors.black
+                                      .withAlpha((0.55 * 255).round())),
+                            ),
                           ),
-                        ),
-                        const SizedBox(height: 6),
-                        if (members.isEmpty)
-                          const Padding(
-                            padding: EdgeInsets.only(bottom: 8),
-                            child: Text('No members yet.'),
+                          const SizedBox(height: 6),
+                          if (members.isEmpty)
+                            const Padding(
+                              padding: EdgeInsets.only(bottom: 8),
+                              child: Text('No members yet.'),
+                            ),
+                          ...members.map((m) {
+                            final isMe = m.id == 'me';
+                            return ListTile(
+                              title: Text(m.name),
+                              subtitle: Text(m.isAdmin ? 'Admin' : 'Member'),
+                              trailing: isMe
+                                  ? null
+                                  : IconButton(
+                                      icon: const Icon(Icons.close),
+                                      onPressed: () {
+                                        members
+                                            .removeWhere((x) => x.id == m.id);
+                                        setLocal(() {});
+                                      },
+                                    ),
+                            );
+                          }),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              'Add from contacts',
+                              style: TextStyle(
+                                  color: Colors.black
+                                      .withAlpha((0.55 * 255).round())),
+                            ),
                           ),
-                        ...members.map((m) {
-                          final isMe = m.id == 'me';
-                          return ListTile(
-                            title: Text(m.name),
-                            subtitle: Text(m.isAdmin ? 'Admin' : 'Member'),
-                            trailing: isMe
-                                ? null
-                                : IconButton(
-                                    icon: const Icon(Icons.close),
-                                    onPressed: () {
-                                      members.removeWhere((x) => x.id == m.id);
-                                      setLocal(() {});
+                          const SizedBox(height: 6),
+                          TextField(
+                            controller: searchCtrl,
+                            decoration: const InputDecoration(
+                              hintText: 'Search contacts…',
+                              prefixIcon: Icon(Icons.search),
+                            ),
+                            onChanged: (_) => setLocal(() {}),
+                          ),
+                          const SizedBox(height: 8),
+                          SizedBox(
+                            height: 220,
+                            child: filtered.isEmpty
+                                ? const Center(child: Text('No contacts.'))
+                                : ListView.builder(
+                                    itemCount: filtered.length,
+                                    itemBuilder: (ctx2, idx) {
+                                      final contact = filtered[idx];
+                                      final selected =
+                                          isSelectedContact(contact);
+                                      return CheckboxListTile(
+                                        value: selected,
+                                        onChanged: (v) =>
+                                            toggleContact(contact, v == true),
+                                        title: Text(contact.coverName.isEmpty
+                                            ? 'Contact'
+                                            : contact.coverName),
+                                        subtitle: (contact.phone ?? '').isEmpty
+                                            ? null
+                                            : Text(contact.phone!),
+                                        dense: true,
+                                        controlAffinity:
+                                            ListTileControlAffinity.leading,
+                                      );
                                     },
                                   ),
-                          );
-                        }),
-                        const SizedBox(height: 8),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            'Add from contacts',
-                            style: TextStyle(color: Colors.black.withAlpha((0.55 * 255).round())),
                           ),
-                        ),
-                        const SizedBox(height: 6),
-                        TextField(
-                          controller: searchCtrl,
-                          decoration: const InputDecoration(
-                            hintText: 'Search contacts…',
-                            prefixIcon: Icon(Icons.search),
-                          ),
-                          onChanged: (_) => setLocal(() {}),
-                        ),
-                        const SizedBox(height: 8),
-                        SizedBox(
-                          height: 220,
-                          child: filtered.isEmpty
-                              ? const Center(child: Text('No contacts.'))
-                              : ListView.builder(
-                                  itemCount: filtered.length,
-                                  itemBuilder: (ctx2, idx) {
-                                    final contact = filtered[idx];
-                                    final selected = isSelectedContact(contact);
-                                    return CheckboxListTile(
-                                      value: selected,
-                                      onChanged: (v) => toggleContact(contact, v == true),
-                                      title: Text(contact.coverName.isEmpty ? 'Contact' : contact.coverName),
-                                      subtitle: (contact.phone ?? '').isEmpty ? null : Text(contact.phone!),
-                                      dense: true,
-                                      controlAffinity: ListTileControlAffinity.leading,
-                                    );
-                                  },
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: TextField(
+                                  controller: nameCtrl,
+                                  decoration: const InputDecoration(
+                                      hintText: 'Member name'),
+                                  onSubmitted: (_) => addMember(),
                                 ),
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: TextField(
-                                controller: nameCtrl,
-                                decoration: const InputDecoration(hintText: 'Member name'),
-                                onSubmitted: (_) => addMember(),
                               ),
-                            ),
-                            const SizedBox(width: 8),
-                            ElevatedButton(onPressed: addMember, child: const Text('Add')),
-                          ],
-                        ),
+                              const SizedBox(width: 8),
+                              ElevatedButton(
+                                  onPressed: addMember,
+                                  child: const Text('Add')),
+                            ],
+                          ),
                         ],
                       ),
                     ),
@@ -1725,7 +2117,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                     child: const Text('Cancel'),
                   ),
                   TextButton(
-                    onPressed: () => Navigator.pop(dctx, List<GroupMember>.from(members)),
+                    onPressed: () =>
+                        Navigator.pop(dctx, List<GroupMember>.from(members)),
                     child: const Text('Save'),
                   ),
                 ],
@@ -1752,6 +2145,11 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     if (_authUiOpen) return;
     if (_hiddenPanelOpen) return;
     _hiddenPanelOpen = true;
+    await BiometricAuthService.warmUp();
+    if (!mounted) {
+      _hiddenPanelOpen = false;
+      return;
+    }
 
     await HiddenPanel.show(
       context,
@@ -1775,7 +2173,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       conversationHidden: _conversationHidden,
       onToggleConversationHidden: () async {
         final next = !_conversationHidden;
-        await _convs.setHidden(conversationId: widget.conversation.id, hidden: next);
+        await _convs.setHidden(
+            conversationId: widget.conversation.id, hidden: next);
         if (!mounted) return;
         setState(() => _conversationHidden = next);
       },
@@ -1803,7 +2202,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       if (n.metrics.pixels <= 0 && n.overscroll < 0) {
         _pullDistance = (_pullDistance + (-n.overscroll)).clamp(0, 140);
         _markPullDirty();
-        if (_pullDistance > 90 && !_pullTriggered) {
+        if (_pullDistance > _pullTriggerDistance && !_pullTriggered) {
           _pullTriggered = true;
           if (_threadUnlocked) {
             _lockWholeThreadNow();
@@ -1819,7 +2218,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       if (n.metrics.pixels <= 0 && delta < 0) {
         _pullDistance = (_pullDistance + (-delta)).clamp(0, 140);
         _markPullDirty();
-        if (_pullDistance > 90 && !_pullTriggered) {
+        if (_pullDistance > _pullTriggerDistance && !_pullTriggered) {
           _pullTriggered = true;
           if (_threadUnlocked) {
             _lockWholeThreadNow();
@@ -1855,7 +2254,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     _pullDistance = (_pullDistance + dy).clamp(0, 140);
     _markPullDirty();
 
-    if (_pullDistance > 90 && !_pullTriggered) {
+    if (_pullDistance > _pullTriggerDistance && !_pullTriggered) {
       _pullTriggered = true;
       if (_threadUnlocked) {
         _lockWholeThreadNow();
@@ -1911,7 +2310,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       _markPullDirty();
     });
 
-    if (_pullDistance > 90 && !_pullTriggered) {
+    if (_pullDistance > _pullTriggerDistance && !_pullTriggered) {
       _pullTriggered = true;
       if (_threadUnlocked) {
         _lockWholeThreadNow();
@@ -1947,10 +2346,96 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   }
 
   Future<void> _openAttachment(AttachmentRef ref) async {
-    if (!_threadUnlocked) return;
-    await AttachmentStore.openAttachment(
+    if (_conversationCovert && !_threadUnlocked) return;
+
+    if (_isImageAttachment(ref)) {
+      final bytes = await AttachmentStore.readAttachmentBytes(
+        conversationId: widget.conversation.id,
+        ref: ref,
+      );
+      if (!mounted) return;
+      if (bytes != null && bytes.isNotEmpty) {
+        await _showImageAttachmentDialog(ref.fileName, bytes);
+        return;
+      }
+    }
+
+    final ok = await AttachmentStore.openAttachment(
       conversationId: widget.conversation.id,
       ref: ref,
+    );
+    if (!mounted || ok) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(content: Text('Could not open attachment.')),
+    );
+  }
+
+  bool _isImageAttachment(AttachmentRef ref) {
+    final mime = (ref.mimeType ?? '').toLowerCase().trim();
+    if (mime.startsWith('image/')) return true;
+    final n = ref.fileName.toLowerCase();
+    return n.endsWith('.png') ||
+        n.endsWith('.jpg') ||
+        n.endsWith('.jpeg') ||
+        n.endsWith('.webp') ||
+        n.endsWith('.gif') ||
+        n.endsWith('.bmp') ||
+        n.endsWith('.heic') ||
+        n.endsWith('.heif');
+  }
+
+  Future<void> _showImageAttachmentDialog(
+      String title, List<int> bytes) async {
+    final data = Uint8List.fromList(bytes);
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        insetPadding: const EdgeInsets.all(12),
+        child: Container(
+          width: 860,
+          height: 620,
+          color: Colors.black,
+          child: Column(
+            mainAxisSize: MainAxisSize.max,
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                color: Colors.black87,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: Colors.white),
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      icon: const Icon(Icons.close, color: Colors.white),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: InteractiveViewer(
+                  minScale: 0.7,
+                  maxScale: 4.0,
+                  child: Center(
+                    child: Image.memory(
+                      data,
+                      fit: BoxFit.contain,
+                      filterQuality: FilterQuality.medium,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -1978,7 +2463,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       children: [
         Text(
           titleText,
-          style: TextStyle(color: fg, fontSize: 16, fontWeight: FontWeight.w600),
+          style:
+              TextStyle(color: fg, fontSize: 16, fontWeight: FontWeight.w600),
         ),
         if (_isGroup)
           Text(
@@ -2007,14 +2493,15 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       },
       child: BackgroundScaffold(
         style: VeilBackgroundStyle.thread,
-      bottomNavigationBar: const BottomNavStrip(
-        current: BottomNavTab.chats,
-        dock: MiniPresenceDock(mode: PresenceMode.messaging, compact: true),
-      ),
-      appBar: AppBar(
+        bottomNavigationBar: const BottomNavStrip(
+          current: BottomNavTab.chats,
+          dock: MiniPresenceDock(mode: PresenceMode.messaging, compact: true),
+        ),
+        appBar: AppBar(
           title: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onDoubleTap: _unlockProfile.doubleTapTitle ? _openHiddenPanel : null,
+            onDoubleTap:
+                _unlockProfile.doubleTapTitle ? _openHiddenPanel : null,
             child: header,
           ),
           actions: [
@@ -2040,31 +2527,81 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
           children: [
             Column(
               children: [
+                if (_networkLikelyOffline)
+                  Container(
+                    width: double.infinity,
+                    margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.withAlpha((0.16 * 255).round()),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: Colors.orange.withAlpha((0.55 * 255).round()),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.wifi_off_rounded,
+                            size: 16, color: Colors.orange),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Connection unstable. Reconnecting and retrying failed messages...',
+                            style: TextStyle(
+                              color: scheme.onSurface,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () => unawaited(_probeNetworkAndRecover()),
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                    ),
+                  ),
                 Expanded(
                   child: _loading
                       ? const Center(child: CircularProgressIndicator())
                       : NotificationListener<ScrollNotification>(
                           onNotification: _onScrollNotification,
-                          child: Listener(
-                            onPointerSignal: (event) {
-                              if (event is PointerScrollEvent) {
-                                final dy = event.scrollDelta.dy;
-                                if (dy < 0) {
-                                  _onWheelPull(-dy);
+                          child: Builder(
+                            builder: (listAreaCtx) => Listener(
+                              onPointerSignal: (event) {
+                                if (event is PointerScrollEvent) {
+                                  final dy = event.scrollDelta.dy;
+                                  if (dy < 0) {
+                                    _onWheelPull(-dy);
+                                  }
                                 }
-                              }
-                            },
-                            child: GestureDetector(
-                              behavior: HitTestBehavior.translucent,
-                              onVerticalDragUpdate: _unlockProfile.pullDownPanel ? _onPullDragUpdate : null,
-                              onVerticalDragEnd: _unlockProfile.pullDownPanel ? _onPullDragEnd : null,
-                              child: ListView.builder(
-                                controller: _scrollController,
-                                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-                                itemCount: _messages.length,
-                                itemBuilder: (context, index) {
-                                  return _messageBubble(_messages[index]);
-                                },
+                              },
+                              onPointerDown: (event) => _onThreadAreaSignalDown(
+                                  event.localPosition, listAreaCtx),
+                              onPointerMove: (event) => _onThreadAreaSignalMove(
+                                  event.localPosition, listAreaCtx),
+                              onPointerUp: (_) => _onThreadAreaSignalUp(),
+                              onPointerCancel: (_) =>
+                                  _bubbleGestureInput.clear(),
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.translucent,
+                                onVerticalDragUpdate:
+                                    _unlockProfile.pullDownPanel
+                                        ? _onPullDragUpdate
+                                        : null,
+                                onVerticalDragEnd: _unlockProfile.pullDownPanel
+                                    ? _onPullDragEnd
+                                    : null,
+                                child: ListView.builder(
+                                  controller: _scrollController,
+                                  padding:
+                                      const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                                  itemCount: _messages.length,
+                                  itemBuilder: (context, index) {
+                                    return _messageBubble(_messages[index]);
+                                  },
+                                ),
                               ),
                             ),
                           ),
@@ -2083,16 +2620,24 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                   duration: const Duration(milliseconds: 120),
                   child: Center(
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
                       decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                        color: Theme.of(context)
+                            .colorScheme
+                            .surfaceContainerHighest,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
-                          color: Theme.of(context).colorScheme.outlineVariant.withAlpha((0.6 * 255).round()),
+                          color: Theme.of(context)
+                              .colorScheme
+                              .outlineVariant
+                              .withAlpha((0.6 * 255).round()),
                         ),
                       ),
                       child: Text(
-                        _threadUnlocked ? 'Pull to lock' : 'Pull to open Hidden Panel',
+                        _threadUnlocked
+                            ? 'Pull to lock'
+                            : 'Pull to open Hidden Panel',
                         style: TextStyle(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
                           fontSize: 12,
@@ -2146,15 +2691,15 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     final hasText = text.isNotEmpty;
     final att = m.attachment;
 
-    final bubbleColor =
-        isMe ? scheme.surface : scheme.surfaceContainerHighest;
+    final bubbleColor = isMe ? scheme.surface : scheme.surfaceContainerHighest;
     final border = scheme.outlineVariant.withAlpha((0.45 * 255).round());
 
     return Align(
       alignment: align,
       child: Row(
         mainAxisSize: MainAxisSize.max,
-        mainAxisAlignment: isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
+        mainAxisAlignment:
+            isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
         crossAxisAlignment: CrossAxisAlignment.end,
         children: [
           if (!isMe)
@@ -2184,63 +2729,84 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                     _onBubblePatternInput(d.localPosition, bubbleCtx);
                     _onBubbleGestureUpdate(d.localPosition, bubbleCtx);
                   },
-                onPanEnd: (_) => _onBubbleGestureEnd(),
-                onLongPress: () => _confirmDeleteMessage(m),
-                onSecondaryTapDown: (_) => _confirmDeleteMessage(m),
-                child: Container(
-                  margin: const EdgeInsets.symmetric(vertical: 6),
-                  padding: const EdgeInsets.all(12),
-                  constraints: const BoxConstraints(maxWidth: 520),
-                  decoration: BoxDecoration(
-                    color: bubbleColor,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: cross,
-                    children: [
-                      if (_isGroup && (m.authorName ?? '').trim().isNotEmpty)
-                        Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: Text(
-                            m.authorName!,
-                            style: TextStyle(color: muted, fontSize: 12),
+                  onPanEnd: (_) => _onBubbleGestureEnd(),
+                  onLongPress: () => _confirmDeleteMessage(m),
+                  onSecondaryTapDown: (_) => _confirmDeleteMessage(m),
+                  child: Container(
+                    margin: const EdgeInsets.symmetric(vertical: 6),
+                    padding: const EdgeInsets.all(12),
+                    constraints: const BoxConstraints(maxWidth: 520),
+                    decoration: BoxDecoration(
+                      color: bubbleColor,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: border),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: cross,
+                      children: [
+                        if (_isGroup && (m.authorName ?? '').trim().isNotEmpty)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: Text(
+                              m.authorName!,
+                              style: TextStyle(color: muted, fontSize: 12),
+                            ),
                           ),
-                        ),
-                      if (hasText)
-                        Text(
-                          text,
-                          style: TextStyle(color: fg, fontSize: 15),
-                        ),
-                      if (att != null) ...[
-                        if (hasText) const SizedBox(height: 8),
-                        _attachmentTile(att),
-                      ],
-                      const SizedBox(height: 6),
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment:
-                            isMe ? MainAxisAlignment.end : MainAxisAlignment.start,
-                        children: [
+                        if (hasText)
                           Text(
-                            '${_formatDate(m.timestamp)} ${_formatTime(m.timestamp)}',
-                            style: TextStyle(color: muted, fontSize: 11),
+                            text,
+                            style: TextStyle(color: fg, fontSize: 15),
                           ),
-                          if (isMe) ...[
-                            const SizedBox(width: 6),
+                        if (att != null) ...[
+                          if (hasText) const SizedBox(height: 8),
+                          _attachmentTile(att),
+                        ],
+                        const SizedBox(height: 6),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          mainAxisAlignment: isMe
+                              ? MainAxisAlignment.end
+                              : MainAxisAlignment.start,
+                          children: [
                             Text(
-                              m.status,
+                              '${_formatDate(m.timestamp)} ${_formatTime(m.timestamp)}',
                               style: TextStyle(color: muted, fontSize: 11),
                             ),
+                            if (isMe) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                m.status,
+                                style: TextStyle(
+                                  color: m.status == 'failed'
+                                      ? Theme.of(context).colorScheme.error
+                                      : muted,
+                                  fontSize: 11,
+                                ),
+                              ),
+                              if (m.status == 'failed') ...[
+                                const SizedBox(width: 4),
+                                InkWell(
+                                  onTap: () => _retryFailedMessage(m),
+                                  borderRadius: BorderRadius.circular(999),
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(2),
+                                    child: Icon(
+                                      Icons.refresh,
+                                      size: 14,
+                                      color: Theme.of(context).colorScheme.error,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
                           ],
-                        ],
-                      ),
-                    ],
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
           ),
           if (isMe)
             Padding(
@@ -2290,9 +2856,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
   Widget _avatarCircle(ImageProvider? img, Message m, double size) {
     final scheme = Theme.of(context).colorScheme;
     final fg = scheme.onSurface;
-    final name = m.isMe
-        ? (_ownerName ?? 'Me')
-        : _displayNameForMessage(m);
+    final name = m.isMe ? (_ownerName ?? 'Me') : _displayNameForMessage(m);
     final letter = name.isEmpty ? '?' : name[0].toUpperCase();
     return CircleAvatar(
       radius: size / 2,
@@ -2320,7 +2884,7 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
     final scheme = Theme.of(context).colorScheme;
     final fg = scheme.onSurface;
     final muted = scheme.onSurfaceVariant;
-    final enabled = _threadUnlocked;
+    final enabled = _threadUnlocked || !_conversationCovert;
 
     return InkWell(
       onTap: enabled ? () => _openAttachment(att) : null,
@@ -2330,7 +2894,8 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
         decoration: BoxDecoration(
           color: scheme.surface,
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
+          border: Border.all(
+              color: scheme.outlineVariant.withAlpha((0.45 * 255).round())),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -2420,36 +2985,6 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
                 onPressed: _openAttachmentMenu,
                 icon: Icon(Icons.add, color: muted),
               ),
-                Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    IconButton(
-                      tooltip: 'To Hidden',
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(width: 40, height: 40),
-                      onPressed: () {
-                        setState(() => _sendHiddenNext = !_sendHiddenNext);
-                      },
-                      icon: Icon(
-                        _sendHiddenNext ? Icons.visibility_off : Icons.visibility_off_outlined,
-                        color: _sendHiddenNext
-                            ? Theme.of(context).colorScheme.primary
-                            : muted,
-                        size: 20,
-                      ),
-                    ),
-                    Text(
-                      _sendHiddenNext ? 'To Hidden Inbox' : 'To Inbox',
-                      style: TextStyle(
-                        color: _sendHiddenNext
-                            ? Theme.of(context).colorScheme.primary
-                            : muted,
-                        fontSize: 10,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ],
-                ),
               Expanded(
                 child: TextField(
                   controller: _composerCtrl,
@@ -2483,14 +3018,28 @@ class _ThreadScreenState extends State<ThreadScreen> with WidgetsBindingObserver
       decoration: BoxDecoration(
         color: scheme.primary.withAlpha((0.12 * 255).round()),
         borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: scheme.primary.withAlpha((0.45 * 255).round())),
+        border:
+            Border.all(color: scheme.primary.withAlpha((0.45 * 255).round())),
       ),
       child: Text(
         label,
-        style: TextStyle(color: scheme.onSurface, fontSize: 10, fontWeight: FontWeight.w600),
+        style: TextStyle(
+            color: scheme.onSurface, fontSize: 10, fontWeight: FontWeight.w600),
       ),
     );
   }
+}
+
+class _FailedOutgoing {
+  final String text;
+  final AttachmentRef? attachment;
+  final String? coverOverride;
+
+  const _FailedOutgoing({
+    required this.text,
+    required this.attachment,
+    required this.coverOverride,
+  });
 }
 
 enum _AttachmentPickSource {

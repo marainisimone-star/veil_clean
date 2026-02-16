@@ -131,11 +131,7 @@ class MessageRepository {
       await _rememberCover(conversationId, cover);
     }
 
-    if (hiddenOverride == true) {
-      await _convs.setHidden(conversationId: conversationId, hidden: true);
-    } else if (hiddenOverride == false && (conv?.isHidden == true)) {
-      await _convs.setHidden(conversationId: conversationId, hidden: false);
-    }
+    // Hidden inbox routing disabled: sender cannot choose hidden delivery.
 
     _events.add(MessageEvent(type: MessageEventType.added, message: msg));
 
@@ -148,20 +144,16 @@ class MessageRepository {
     // Best-effort: send to remote backend (cover text only for now).
     try {
       final firebaseSupported =
-          kIsWeb ||
-          Platform.isAndroid ||
-          Platform.isIOS ||
-          Platform.isMacOS;
+          kIsWeb || Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
       if (firebaseSupported) {
         final uid = FirebaseAuth.instance.currentUser?.uid;
         if (uid != null) {
-          final hiddenFlag = (hiddenOverride == true) || (conv?.isHidden == true);
           final remote = RemoteMessage(
             id: msg.id,
             conversationId: conversationId,
             senderId: uid,
             text: cover.trim().isEmpty ? ' ' : cover.trim(),
-            hidden: hiddenFlag,
+            hidden: false,
             createdAt: now,
           );
           await FirebaseBackend.I.sendMessage(remote);
@@ -203,9 +195,7 @@ class MessageRepository {
         when: rm.createdAt,
       );
 
-      if (rm.hidden) {
-        await _convs.setHidden(conversationId: rm.conversationId, hidden: true);
-      }
+      // Hidden inbox routing disabled.
 
       return true;
     } catch (_) {
@@ -608,6 +598,9 @@ class MessageRepository {
       conversationId,
       override: effectiveSettings.languageMode,
     );
+    final lang = (languageHint == 'it' || languageHint == 'en')
+        ? languageHint
+        : 'en';
     final aiCover = await CoverAiService.I.generateCover(
       realText: real,
       conversationId: conversationId,
@@ -626,12 +619,13 @@ class MessageRepository {
 
     final isBusiness = style == CoverStyle.business;
 
-    final topic = _inferTopic(real, isBusiness: isBusiness);
+    final topic = _inferTopic(real, isBusiness: isBusiness, lang: lang);
     final person = _inferPerson(
         conversation: conversation,
         contact: contact,
-        conversationId: conversationId);
-    final when = _inferTimeHint();
+        conversationId: conversationId,
+        lang: lang);
+    final when = _inferTimeHint(lang: lang);
 
     final templates = _templates(
       outgoing: outgoing,
@@ -639,6 +633,7 @@ class MessageRepository {
       topic: topic,
       person: person,
       when: when,
+      lang: lang,
     );
 
     final baseSeed = _hash(
@@ -649,7 +644,8 @@ class MessageRepository {
       final idx = (baseSeed + i) % templates.length;
       final candidate = templates[idx].trim();
       if (candidate.isEmpty) continue;
-      if (!_isRecentDuplicate(candidate, recentCovers, coverHistory, globalHistory)) {
+      if (!_isRecentDuplicate(
+          candidate, recentCovers, coverHistory, globalHistory)) {
         return candidate;
       }
     }
@@ -663,9 +659,22 @@ class MessageRepository {
     required String topic,
     required String person,
     required String when,
+    required String lang,
   }) {
+    final it = lang != 'en';
     if (isBusiness) {
       if (outgoing) {
+        if (!it) {
+          return <String>[
+            'Got it, I will handle $topic.',
+            'Perfect, I will update $person $when.',
+            'Clear, I am taking ownership and will sync back.',
+            'Ok, I am on it now and will close it soon.',
+            'Confirmed, I will track this and share updates.',
+            'Sounds good, I will coordinate the next step on $topic.',
+            'Received, I will do a quick check and get back to you.',
+          ];
+        }
         return <String>[
           'Ricevuto, procedo su $topic.',
           'Perfetto, aggiorno $person $when.',
@@ -674,14 +683,24 @@ class MessageRepository {
           'Confermato, tengo traccia e condivido update.',
           'Va bene, coordino il prossimo passo su $topic.',
           'Ricevuto, faccio un check rapido e torno da te.',
-          'Perfect, I will handle it and message you later.',
+        ];
+      }
+      if (!it) {
+        return <String>[
+          'Ok, received on $topic.',
+          'Perfect, I stay aligned.',
+          'Clear, thanks for the update.',
+          'Confirmed, we can proceed this way.',
+          'Received, I am monitoring this.',
+          'Ok, let us sync $when.',
+          'All clear, I will update the team.',
+          'Sounds good, thanks $person.',
         ];
       }
       return <String>[
         'Ok, ricevuto su $topic.',
         'Perfetto, resto allineato.',
         'Chiaro, grazie per l’update.',
-        'Confirmed, let us proceed this way.',
         'Ricevuto, tengo monitorato.',
         'Ok, ci sentiamo $when per il punto.',
         'Tutto chiaro, aggiorno il team.',
@@ -690,24 +709,44 @@ class MessageRepository {
     }
 
     if (outgoing) {
+      if (!it) {
+        return <String>[
+          'Ok, I will handle it $when.',
+          'Perfect, I will update $person after.',
+          'Sounds good, we can do it this way for $topic.',
+          'Received, I will text you as soon as I can.',
+          'Works for me, I will check and update you later.',
+          'Ok, I will sort this out first.',
+          'Perfect, I will pass by and keep you posted.',
+          'Great, we will catch up later.',
+        ];
+      }
       return <String>[
         'Ok, ci penso io $when.',
         'Perfetto, poi aggiorno $person.',
-        'Sounds good, let us do it this way for $topic.',
         'Ricevuto, ti scrivo appena riesco.',
         'Ci sta, controllo e ti dico dopo.',
         'Ok, intanto sistemo questa cosa.',
         'Perfetto, passo io e poi ti faccio sapere.',
-        'Great, we will catch up later.',
       ];
     }
 
+    if (!it) {
+      return <String>[
+        'Ok, perfect.',
+        'Sounds good, thanks.',
+        'Clear, received.',
+        'All good, we can sync $when.',
+        'Received.',
+        'Sounds good $person.',
+        'Ok, great on $topic.',
+      ];
+    }
     return <String>[
       'Ok, perfetto.',
       'Va bene, grazie.',
       'Chiaro, ricevuto.',
       'Tutto ok, ci sentiamo $when.',
-      'Perfect, then we will proceed this way.',
       'Ricevuto 👍',
       'Va bene $person, ci sta.',
       'Ok, ottimo su $topic.',
@@ -797,58 +836,73 @@ class MessageRepository {
         .toSet();
   }
 
-  String _inferTopic(String real, {required bool isBusiness}) {
+  String _inferTopic(String real, {required bool isBusiness, required String lang}) {
+    final it = lang != 'en';
     final l = real.toLowerCase();
 
     if (l.contains('contratt') ||
         l.contains('agreement') ||
         l.contains('nda')) {
+      if (!it) return isBusiness ? 'the contract' : 'the docs';
       return isBusiness ? 'il contratto' : 'i documenti';
     }
     if (l.contains('budget') ||
         l.contains('costo') ||
         l.contains('preventiv')) {
+      if (!it) return isBusiness ? 'the budget' : 'the costs';
       return isBusiness ? 'il budget' : 'le spese';
     }
     if (l.contains('deadline') ||
         l.contains('scadenza') ||
         l.contains('urgent')) {
+      if (!it) return isBusiness ? 'the deadline' : 'timing';
       return isBusiness ? 'la scadenza' : 'i tempi';
     }
     if (l.contains('cliente') ||
         l.contains('client') ||
         l.contains('partner')) {
+      if (!it) return isBusiness ? 'the client' : 'the person';
       return isBusiness ? 'il cliente' : 'la persona';
     }
     if (l.contains('support') || l.contains('ticket') || l.contains('bug')) {
+      if (!it) return isBusiness ? 'support' : 'the issue';
       return isBusiness ? 'il supporto' : 'il problema';
     }
     if (l.contains('present') || l.contains('slide') || l.contains('deck')) {
+      if (!it) return isBusiness ? 'the deck' : 'the material';
       return isBusiness ? 'la presentazione' : 'il materiale';
     }
     if (l.contains('viaggio') || l.contains('flight') || l.contains('hotel')) {
+      if (!it) return isBusiness ? 'the trip' : 'the trip';
       return isBusiness ? 'la trasferta' : 'il viaggio';
     }
     if (l.contains('spesa') || l.contains('cena') || l.contains('pranzo')) {
+      if (!it) return isBusiness ? 'expenses' : 'the plan';
       return isBusiness ? 'le note spese' : 'il programma';
     }
     if (l.contains('family') || l.contains('famiglia') || l.contains('casa')) {
+      if (!it) return isBusiness ? 'the agenda' : 'home';
       return isBusiness ? 'l’agenda' : 'la casa';
     }
 
     if (l.contains('meeting') || l.contains('riun') || l.contains('call')) {
+      if (!it) return isBusiness ? 'the meeting' : 'the plan';
       return isBusiness ? 'la riunione' : 'l’organizzazione';
     }
     if (l.contains('doc') || l.contains('file') || l.contains('report')) {
+      if (!it) return isBusiness ? 'the document' : 'that file';
       return isBusiness ? 'il documento' : 'quel file';
     }
     if (l.contains('pag') || l.contains('invoice') || l.contains('fattur')) {
+      if (!it) return isBusiness ? 'billing' : 'payments';
       return isBusiness ? 'la parte amministrativa' : 'i conti';
     }
     if (l.contains('sped') || l.contains('delivery') || l.contains('ordine')) {
+      if (!it) return isBusiness ? 'delivery' : 'the order';
       return isBusiness ? 'la consegna' : 'l’ordine';
     }
 
+    if (!it) return isBusiness ? 'the task' : 'that thing';
     if (isBusiness) return 'la pratica';
     return 'la cosa';
   }
@@ -857,6 +911,7 @@ class MessageRepository {
     required Conversation? conversation,
     required Contact? contact,
     required String conversationId,
+    required String lang,
   }) {
     if (conversation?.isGroup == true) {
       final members = conversation?.groupMembers ?? const [];
@@ -872,14 +927,19 @@ class MessageRepository {
 
     final c = contact?.coverName.trim() ?? '';
     if (c.isNotEmpty) return c;
-    return 'te';
+    return lang == 'en' ? 'you' : 'te';
   }
 
-  String _inferTimeHint() {
+  String _inferTimeHint({required String lang}) {
     final h = DateTime.now().hour;
+    if (lang == 'en') {
+      if (h < 12) return 'this morning';
+      if (h < 18) return 'this afternoon';
+      return 'later';
+    }
     if (h < 12) return 'in mattinata';
     if (h < 18) return 'nel pomeriggio';
-    return 'later';
+    return 'piu tardi';
   }
 
   Future<List<String>> _loadCoverHistory(String conversationId) async {

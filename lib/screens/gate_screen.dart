@@ -70,8 +70,7 @@ class _GateScreenState extends State<GateScreen> {
           kIsWeb ||
           Platform.isAndroid ||
           Platform.isIOS ||
-          Platform.isMacOS ||
-          Platform.isWindows;
+          Platform.isMacOS;
       if (firebaseSupported) {
         try {
           await FirebaseBackend.I.init();

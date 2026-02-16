@@ -23,11 +23,12 @@ class NotificationService {
       FlutterLocalNotificationsPlugin();
 
   bool _initialized = false;
+  bool get _supportsFcm => Platform.isAndroid || Platform.isIOS;
 
   Future<void> init() async {
     if (_initialized) return;
 
-    if (Platform.isAndroid || Platform.isIOS) {
+    if (_supportsFcm) {
       try {
         await Firebase.initializeApp(
           options: DefaultFirebaseOptions.currentPlatform,
@@ -37,7 +38,9 @@ class NotificationService {
       }
     }
 
-    FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+    if (_supportsFcm) {
+      FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
+    }
 
     const android = AndroidInitializationSettings('@mipmap/ic_launcher');
     const ios = DarwinInitializationSettings();
@@ -58,22 +61,25 @@ class NotificationService {
       );
     }
 
-    await _requestPermissions();
+    if (_supportsFcm) {
+      await _requestPermissions();
 
-    FirebaseMessaging.onMessage.listen((message) async {
-      await _showLocalForMessage(message);
-    });
+      FirebaseMessaging.onMessage.listen((message) async {
+        await _showLocalForMessage(message);
+      });
 
-    try {
-      await refreshToken();
-    } catch (e, st) {
-      AppLogger.w('FCM token refresh failed', error: e, stackTrace: st);
+      try {
+        await refreshToken();
+      } catch (e, st) {
+        AppLogger.w('FCM token refresh failed', error: e, stackTrace: st);
+      }
     }
 
     _initialized = true;
   }
 
   Future<String?> refreshToken() async {
+    if (!_supportsFcm) return null;
     try {
       final token = await FirebaseMessaging.instance.getToken();
       if (token != null && token.trim().isNotEmpty) {
@@ -92,6 +98,7 @@ class NotificationService {
   }
 
   Future<void> _requestPermissions() async {
+    if (!_supportsFcm) return;
     await FirebaseMessaging.instance.requestPermission(
       alert: true,
       badge: true,

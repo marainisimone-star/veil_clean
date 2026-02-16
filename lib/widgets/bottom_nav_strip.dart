@@ -18,6 +18,7 @@ import '../services/external_link_service.dart';
 enum BottomNavTab {
   profile,
   chats,
+  social,
   contacts,
   calendar,
   camera,
@@ -58,7 +59,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     final photo = LocalStorage.getString('veil_owner_photo_b64_v1');
     setState(() {
       _ownerName = (name == null || name.trim().isEmpty) ? null : name.trim();
-      _ownerPhotoB64 = (photo == null || photo.trim().isEmpty) ? null : photo.trim();
+      _ownerPhotoB64 =
+          (photo == null || photo.trim().isEmpty) ? null : photo.trim();
     });
   }
 
@@ -77,7 +79,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
   String _ownerInitials() {
     final name = (_ownerName ?? 'Owner').trim();
     if (name.isEmpty) return 'O';
-    final parts = name.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    final parts =
+        name.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
     if (parts.isEmpty) return name[0].toUpperCase();
     if (parts.length == 1) return parts.first[0].toUpperCase();
     return '${parts[0][0]}${parts[1][0]}'.toUpperCase();
@@ -111,10 +114,12 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     return 'photo_$y$m${d}_$hh$mm.jpg';
   }
 
+  // ignore: unused_element
   Future<void> _cameraFlow() async {
     bool supported = Platform.isAndroid || Platform.isIOS;
     try {
-      supported = supported && _imagePicker.supportsImageSource(ImageSource.camera);
+      supported =
+          supported && _imagePicker.supportsImageSource(ImageSource.camera);
     } catch (_) {}
 
     XFile? xf;
@@ -164,6 +169,7 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     }
   }
 
+  // ignore: unused_element
   Future<void> _callFlow() async {
     final convs = await _convs.getAllSorted();
     if (!mounted) return;
@@ -202,11 +208,11 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     );
     if (action == null) return;
 
-      await _startJitsiCall(
-        conversationId: picked.id,
-        title: picked.title,
-        video: action == _CallAction.video,
-      );
+    await _startJitsiCall(
+      conversationId: picked.id,
+      title: picked.title,
+      video: action == _CallAction.video,
+    );
   }
 
   Future<void> _startJitsiCall({
@@ -215,8 +221,10 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     required bool video,
   }) async {
     final room = 'veil_$conversationId';
-    final displayName = (_ownerName ?? '').trim().isEmpty ? 'Veil User' : _ownerName!.trim();
-    final subject = Uri.encodeComponent(title.trim().isEmpty ? 'Veil Call' : title.trim());
+    final displayName =
+        (_ownerName ?? '').trim().isEmpty ? 'Veil User' : _ownerName!.trim();
+    final subject =
+        Uri.encodeComponent(title.trim().isEmpty ? 'Veil Call' : title.trim());
     final url = 'https://meet.jit.si/$room'
         '#config.startWithVideoMuted=${video ? 'false' : 'true'}'
         '&config.startWithAudioMuted=false'
@@ -259,6 +267,7 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     }
   }
 
+  // ignore: unused_element
   Future<void> _scheduleCallFlow() async {
     final convs = await _convs.getAllSorted();
     if (!mounted) return;
@@ -313,7 +322,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     if (!mounted) return;
     final time = await showTimePicker(
       context: context,
-      initialTime: TimeOfDay.fromDateTime(DateTime.now().add(const Duration(minutes: 30))),
+      initialTime: TimeOfDay.fromDateTime(
+          DateTime.now().add(const Duration(minutes: 30))),
     );
     if (time == null) return;
 
@@ -321,7 +331,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     final title = await _promptTextInput(title: 'Call title', hint: 'Title');
     if (title == null || title.trim().isEmpty) return;
 
-    final start = DateTime(date.year, date.month, date.day, time.hour, time.minute);
+    final start =
+        DateTime(date.year, date.month, date.day, time.hour, time.minute);
     final end = start.add(const Duration(hours: 1));
     final room = picked.conversations.isNotEmpty
         ? 'veil_${picked.conversations.first.id}'
@@ -385,36 +396,36 @@ class _BottomNavStripState extends State<BottomNavStrip> {
 
     final joinText = 'Join Veil $kindLabel call: $joinUrl';
 
-      if (action == _ScheduleAction.sendVeil) {
-        if (picked.conversations.isEmpty) {
-          _toast('No Veil recipients selected.');
-          return;
-        }
-        var sent = 0;
-        for (final c in picked.conversations) {
-          final att = await AttachmentStore.importFromBytes(
-            conversationId: c.id,
-            bytes: utf8.encode(ics),
-            fileName: fileName,
-            mimeType: 'text/calendar',
-          );
-          if (att == null) continue;
-          await _repo.sendMessage(
-            conversationId: c.id,
-            text: joinText,
-            isMe: true,
-            attachmentRef: att,
-          );
-          sent += 1;
-        }
-        if (!mounted) return;
-        if (sent == 0) {
-          _toast('Could not attach invite.');
-        } else {
-          _toast('Invite sent to $sent chat${sent == 1 ? '' : 's'}.');
-        }
+    if (action == _ScheduleAction.sendVeil) {
+      if (picked.conversations.isEmpty) {
+        _toast('No Veil recipients selected.');
         return;
       }
+      var sent = 0;
+      for (final c in picked.conversations) {
+        final att = await AttachmentStore.importFromBytes(
+          conversationId: c.id,
+          bytes: utf8.encode(ics),
+          fileName: fileName,
+          mimeType: 'text/calendar',
+        );
+        if (att == null) continue;
+        await _repo.sendMessage(
+          conversationId: c.id,
+          text: joinText,
+          isMe: true,
+          attachmentRef: att,
+        );
+        sent += 1;
+      }
+      if (!mounted) return;
+      if (sent == 0) {
+        _toast('Could not attach invite.');
+      } else {
+        _toast('Invite sent to $sent chat${sent == 1 ? '' : 's'}.');
+      }
+      return;
+    }
 
     if (action == _ScheduleAction.save) {
       final dir = await Directory.systemTemp.createTemp('veil_invite_');
@@ -639,7 +650,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
               itemCount: convs.length,
               itemBuilder: (_, i) {
                 final c = convs[i];
-                final title = c.title.trim().isEmpty ? 'Conversation' : c.title.trim();
+                final title =
+                    c.title.trim().isEmpty ? 'Conversation' : c.title.trim();
                 return ListTile(
                   title: Text(title, overflow: TextOverflow.ellipsis),
                   onTap: () => Navigator.pop(ctx, c),
@@ -658,7 +670,8 @@ class _BottomNavStripState extends State<BottomNavStrip> {
     );
   }
 
-  Future<_RecipientSelection?> _pickConversations(List<Conversation> convs) async {
+  Future<_RecipientSelection?> _pickConversations(
+      List<Conversation> convs) async {
     final picked = <String>{};
     var externalRaw = '';
     return showDialog<_RecipientSelection>(
@@ -676,8 +689,9 @@ class _BottomNavStripState extends State<BottomNavStrip> {
                     itemCount: convs.length,
                     itemBuilder: (_, i) {
                       final c = convs[i];
-                      final title =
-                          c.title.trim().isEmpty ? 'Conversation' : c.title.trim();
+                      final title = c.title.trim().isEmpty
+                          ? 'Conversation'
+                          : c.title.trim();
                       final checked = picked.contains(c.id);
                       return CheckboxListTile(
                         value: checked,
@@ -776,127 +790,73 @@ class _BottomNavStripState extends State<BottomNavStrip> {
           : null,
     );
 
-      final isNarrow = MediaQuery.of(context).size.width < 600;
-      final reservedDockWidth = (!isNarrow && widget.dock != null) ? 210.0 : 0.0;
-      final dockHeight = isNarrow ? 60.0 : 72.0;
+    const dockHeight = 60.0;
     return SafeArea(
       top: false,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final barWidth =
-              (constraints.maxWidth - reservedDockWidth).clamp(0.0, constraints.maxWidth);
-          return SizedBox(
-            width: double.infinity,
-            height: dockHeight,
-            child: Stack(
-              children: [
-                Align(
-                  alignment: Alignment.bottomLeft,
-                  child: SizedBox(
-                    width: barWidth,
-                      child: Container(
-                        height: dockHeight,
-                        padding: EdgeInsets.fromLTRB(isNarrow ? 4 : 8, 8, isNarrow ? 4 : 8, 10),
-                        decoration: BoxDecoration(
-                          color: scheme.surface,
-                          border: Border(
-                            top: BorderSide(color: border),
-                          ),
-                        ),
-                        child: Row(
-                          mainAxisAlignment: isNarrow ? MainAxisAlignment.spaceEvenly : MainAxisAlignment.spaceBetween,
-                          children: [
-            bubble(
-              child: avatar,
-              tooltip: 'Profile',
-              selected: widget.current == BottomNavTab.profile,
-              onTap: () => _goTo(AppRoutes.onboarding),
+      child: SizedBox(
+        width: double.infinity,
+        height: dockHeight,
+        child: Container(
+          height: dockHeight,
+          padding: const EdgeInsets.fromLTRB(4, 8, 4, 10),
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            border: Border(
+              top: BorderSide(color: border),
             ),
-            bubble(
-              child: Icon(Icons.photo_camera_outlined, color: muted),
-              tooltip: 'Camera',
-              selected: widget.current == BottomNavTab.camera,
-              onTap: _cameraFlow,
-            ),
-            bubble(
-              child: Icon(Icons.call_outlined, color: muted),
-              tooltip: 'Call',
-              selected: widget.current == BottomNavTab.calls,
-              onTap: _callFlow,
-            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: [
+              bubble(
+                child: avatar,
+                tooltip: 'Profile',
+                selected: widget.current == BottomNavTab.profile,
+                onTap: () => _goTo(AppRoutes.onboarding),
+              ),
               bubble(
                 child: Icon(Icons.chat_bubble_outline, color: muted),
                 tooltip: 'Chats',
                 selected: widget.current == BottomNavTab.chats,
                 onTap: () => _goTo(AppRoutes.inbox),
               ),
-              if (isNarrow)
-                bubble(
-                  child: _badgeIcon(Icons.storefront_outlined, muted, scheme),
-                  tooltip: 'Social',
-                  selected: false,
-                  onTap: () => _goTo(AppRoutes.vetrine),
-                ),
               bubble(
-                child: Icon(Icons.people_outline, color: muted),
-                tooltip: 'Contacts',
-                selected: widget.current == BottomNavTab.contacts,
-                onTap: () => _goTo(AppRoutes.contacts),
+                child: _badgeIcon(Icons.storefront_outlined, muted, scheme),
+                tooltip: 'Social',
+                selected: widget.current == BottomNavTab.social,
+                onTap: () => _goTo(AppRoutes.vetrine),
               ),
-            bubble(
-              child: Icon(Icons.calendar_today_outlined, color: muted),
-              tooltip: 'Schedule call',
-              selected: widget.current == BottomNavTab.calendar,
-              onTap: _scheduleCallFlow,
-            ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                  if (!isNarrow && widget.dock != null)
-                    Positioned(
-                      right: 0,
-                      bottom: 0,
-                      width: reservedDockWidth,
-                      height: dockHeight,
-                    child: Align(
-                      alignment: Alignment.bottomRight,
-                      child: widget.dock!,
-                    ),
-                  ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-    }
-  }
-
-  Widget _badgeIcon(IconData icon, Color iconColor, ColorScheme scheme) {
-    return Stack(
-      clipBehavior: Clip.none,
-      children: [
-        Icon(icon, color: iconColor),
-        Positioned(
-          right: -2,
-          top: -2,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-            decoration: BoxDecoration(
-              color: scheme.primary.withAlpha((0.18 * 255).round()),
-              borderRadius: BorderRadius.circular(999),
-            ),
-            child: Text(
-              '2',
-              style: TextStyle(color: scheme.onSurface, fontSize: 9),
-            ),
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
+}
+
+Widget _badgeIcon(IconData icon, Color iconColor, ColorScheme scheme) {
+  return Stack(
+    clipBehavior: Clip.none,
+    children: [
+      Icon(icon, color: iconColor),
+      Positioned(
+        right: -2,
+        top: -2,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
+          decoration: BoxDecoration(
+            color: scheme.primary.withAlpha((0.18 * 255).round()),
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Text(
+            '2',
+            style: TextStyle(color: scheme.onSurface, fontSize: 9),
+          ),
+        ),
+      ),
+    ],
+  );
+}
 
 enum _CameraAction {
   sendVeil,

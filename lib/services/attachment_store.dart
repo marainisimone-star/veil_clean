@@ -168,8 +168,32 @@ class AttachmentStore {
     }
   }
 
+  static Future<List<int>?> readAttachmentBytes({
+    required String conversationId,
+    required AttachmentRef ref,
+  }) async {
+    try {
+      final raw = LocalStorage.getString(_key(conversationId, ref.id));
+      if (raw == null || raw.trim().isEmpty) return null;
+
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+
+      final pack = CipherPack.fromMap(decoded.cast<String, dynamic>());
+      final clearB64 = await CryptoService().decrypt(
+        conversationId: conversationId,
+        pack: pack,
+      );
+      final bytes = base64Decode(clearB64);
+      if (bytes.isEmpty) return null;
+      return bytes;
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Decrypt and write to temp, open with OS, then delete temp (best-effort).
-  static Future<void> openAttachment({
+  static Future<bool> openAttachment({
     required String conversationId,
     required AttachmentRef ref,
   }) async {
@@ -177,21 +201,11 @@ class AttachmentStore {
     String? outPath;
 
     try {
-      final raw = LocalStorage.getString(_key(conversationId, ref.id));
-      if (raw == null || raw.trim().isEmpty) return;
-
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map) return;
-
-      final pack = CipherPack.fromMap(decoded.cast<String, dynamic>());
-
-      final clearB64 = await CryptoService().decrypt(
+      final bytes = await readAttachmentBytes(
         conversationId: conversationId,
-        pack: pack,
+        ref: ref,
       );
-
-      final bytes = base64Decode(clearB64);
-      if (bytes.isEmpty) return;
+      if (bytes == null || bytes.isEmpty) return false;
 
       // Create a unique temp folder for this open action
       dir = Directory.systemTemp.createTempSync('veil_att_');
@@ -212,16 +226,18 @@ class AttachmentStore {
         await OpenFilex.open(outPath);
       } else {
         // Unsupported platform: do nothing else
-        return;
+        return false;
       }
 
       // ✅ Delay wipe slightly so Windows has time to open the file
       _wipeTempPathLater(outPath, dirPath: dir.path);
+      return true;
     } catch (_) {
       // If anything fails, still try cleanup if we created stuff
       if (outPath != null && dir != null) {
         _wipeTempPathNow(outPath, dirPath: dir.path);
       }
+      return false;
     }
   }
 

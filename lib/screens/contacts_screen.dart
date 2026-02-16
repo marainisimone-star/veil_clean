@@ -9,8 +9,10 @@ import '../data/conversation_store.dart' as convs;
 import '../models/contact.dart';
 import '../routes/app_routes.dart';
 import '../security/owner_auth_flow.dart';
+import '../security/owner_auth_service.dart';
 import '../security/biometric_auth_service.dart';
 import '../security/secure_gate.dart';
+import '../security/device_contacts_service.dart';
 import '../security/unlock_service.dart';
 import '../widgets/background_scaffold.dart';
 import '../widgets/bottom_nav_strip.dart';
@@ -25,9 +27,12 @@ class ContactsScreen extends StatefulWidget {
 class _ContactsScreenState extends State<ContactsScreen> {
   final ContactRepository _repo = ContactRepository();
   final convs.ConversationStore _convs = convs.ConversationStore();
+  final DeviceContactsService _deviceContacts = DeviceContactsService();
 
   late Future<List<Contact>> _future;
   Map<String, int> _unreadByContact = const {};
+  bool _unreadOnly = false;
+  bool _importingDeviceContacts = false;
   final _searchCtrl = TextEditingController();
   Timer? _searchDebounce;
 
@@ -60,6 +65,146 @@ class _ContactsScreenState extends State<ContactsScreen> {
     await _loadUnreadCounts();
   }
 
+  void _toggleUnreadOnly() {
+    setState(() => _unreadOnly = !_unreadOnly);
+  }
+
+  Future<void> _importAndSyncFromDevice() async {
+    if (_importingDeviceContacts) return;
+    setState(() => _importingDeviceContacts = true);
+    try {
+      final granted = await _deviceContacts.requestPermissionIfNeeded();
+      if (!granted) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Contacts permission denied.')),
+        );
+        return;
+      }
+
+      final device = await _deviceContacts.fetchContacts();
+      if (!mounted) return;
+      if (device.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No device contacts found.')),
+        );
+        return;
+      }
+
+      final appContacts = await _repo.getAll();
+      final byPhone = <String, Contact>{};
+      final byName = <String, Contact>{};
+      for (final c in appContacts) {
+        final p = DeviceContactsService.normalizePhone(c.phone ?? '');
+        if (p.isNotEmpty) byPhone[p] = c;
+        final n = c.coverName.trim().toLowerCase();
+        if (n.isNotEmpty) byName[n] = c;
+      }
+
+      var created = 0;
+      var updated = 0;
+      var skipped = 0;
+
+      for (final d in device) {
+        final name = d.displayName.trim();
+        final phone = d.phone.trim();
+        final normalizedPhone = DeviceContactsService.normalizePhone(phone);
+        if (name.isEmpty && normalizedPhone.isEmpty) {
+          skipped += 1;
+          continue;
+        }
+
+        Contact? existing;
+        if (normalizedPhone.isNotEmpty) {
+          existing = byPhone[normalizedPhone];
+        }
+        if (existing == null && name.isNotEmpty) {
+          existing = byName[name.toLowerCase()];
+        }
+
+        if (existing == null) {
+          final parts = name
+              .split(RegExp(r'\s+'))
+              .where((e) => e.isNotEmpty)
+              .toList(growable: false);
+          final first = parts.isNotEmpty ? parts.first : null;
+          final last = parts.length > 1 ? parts.skip(1).join(' ') : null;
+          final createdContact = Contact(
+            id: _repo.newId(),
+            coverName:
+                name.isNotEmpty ? name : (phone.isNotEmpty ? phone : 'Contact'),
+            coverEmoji: null,
+            mode: ContactMode.plain,
+            category: ContactCategory.private,
+            coverStyleOverride: CoverStyleOverride.auto,
+            favorite: false,
+            firstName: first,
+            lastName: last,
+            phone: phone.isNotEmpty ? phone : null,
+          );
+          await _repo.upsert(createdContact);
+          created += 1;
+          if (normalizedPhone.isNotEmpty) {
+            byPhone[normalizedPhone] = createdContact;
+          }
+          final createdName = createdContact.coverName.trim().toLowerCase();
+          if (createdName.isNotEmpty) {
+            byName[createdName] = createdContact;
+          }
+          continue;
+        }
+
+        var next = existing;
+        var changed = false;
+
+        if (next.coverName.trim().isEmpty && name.isNotEmpty) {
+          next = next.copyWith(coverName: name);
+          changed = true;
+        }
+        if ((next.phone ?? '').trim().isEmpty && phone.isNotEmpty) {
+          next = next.copyWith(phone: phone);
+          changed = true;
+        }
+        if ((next.firstName ?? '').trim().isEmpty && name.isNotEmpty) {
+          final parts = name
+              .split(RegExp(r'\s+'))
+              .where((e) => e.isNotEmpty)
+              .toList(growable: false);
+          if (parts.isNotEmpty) {
+            next = next.copyWith(
+              firstName: parts.first,
+              lastName:
+                  parts.length > 1 ? parts.skip(1).join(' ') : next.lastName,
+            );
+            changed = true;
+          }
+        }
+
+        if (changed) {
+          await _repo.upsert(next);
+          updated += 1;
+          final p = DeviceContactsService.normalizePhone(next.phone ?? '');
+          if (p.isNotEmpty) byPhone[p] = next;
+          final n = next.coverName.trim().toLowerCase();
+          if (n.isNotEmpty) byName[n] = next;
+        } else {
+          skipped += 1;
+        }
+      }
+
+      await _reload();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+              'Device contacts synced. New: $created · Updated: $updated · Skipped: $skipped'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _importingDeviceContacts = false);
+    }
+  }
+
   Future<void> _loadUnreadCounts() async {
     try {
       final convsList = await _convs.getAllSorted();
@@ -87,21 +232,31 @@ class _ContactsScreenState extends State<ContactsScreen> {
       return false;
     }
 
-    final hasBio = await BiometricAuthService.hasAvailableBiometrics();
+    final hasBio = await BiometricAuthService.canPromptDeviceAuth();
     if (!mounted) return false;
     if (hasBio) {
       final okBio = await OwnerAuthFlow.ensureOwnerSessionUnlocked(context);
       if (!mounted) return false;
       if (okBio) return true;
-      return false;
+      // Fallback to PIN when biometrics are available but fail/cancel.
+      return _unlockWithPinFallback();
     }
 
+    return _unlockWithPinFallback();
+  }
+
+  Future<bool> _unlockWithPinFallback() async {
     final unlock = UnlockService();
-    final hasPin = await unlock.hasPassphrase();
+    final ownerAuth = OwnerAuthService();
+    final hasAppPin = await unlock.hasPassphrase();
+    final hasOwnerPin =
+        await ownerAuth.hasPin() || await ownerAuth.hasAlternativePin();
     if (!mounted) return false;
-    if (!hasPin) {
+    if (!hasAppPin && !hasOwnerPin) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Set a PIN to access contacts.')),
+        const SnackBar(
+          content: Text('Biometric unlock failed and no PIN is configured.'),
+        ),
       );
       return false;
     }
@@ -110,11 +265,13 @@ class _ContactsScreenState extends State<ContactsScreen> {
     if (!mounted) return false;
     if (pin == null || pin.trim().isEmpty) return false;
 
-    final okPin = await unlock.verifyPassphrase(pin.trim());
+    final raw = pin.trim();
+    final okPin =
+        await unlock.verifyPassphrase(raw) || await ownerAuth.verifyAnyPin(raw);
     if (!mounted) return false;
     if (!okPin) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Wrong PIN.')),
+        const SnackBar(content: Text('Wrong PIN (try app PIN or owner PIN).')),
       );
       return false;
     }
@@ -237,12 +394,38 @@ class _ContactsScreenState extends State<ContactsScreen> {
     }
   }
 
+  Future<void> _toggleFavorite(Contact c) async {
+    final okAuth = await _requireOwnerAccess();
+    if (!mounted || !okAuth) {
+      return;
+    }
+    final next = c.copyWith(favorite: !c.favorite);
+    await _repo.upsert(next);
+    await _reload();
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          next.favorite
+              ? '"${next.coverName}" pinned to top of inbox.'
+              : '"${next.coverName}" unpinned from top of inbox.',
+        ),
+      ),
+    );
+  }
 
   List<Contact> _filter(List<Contact> all) {
+    final scoped = _unreadOnly
+        ? all
+            .where((c) => (_unreadByContact[c.id] ?? 0) > 0)
+            .toList(growable: false)
+        : all;
     final q = _searchCtrl.text.trim().toLowerCase();
-    if (q.isEmpty) return all;
+    if (q.isEmpty) return scoped;
 
-    return all.where((c) {
+    return scoped.where((c) {
       final cover = c.coverName.toLowerCase();
       final phone = (c.phone ?? '').toLowerCase();
       final real = (c.realName ?? '').toLowerCase();
@@ -295,6 +478,24 @@ class _ContactsScreenState extends State<ContactsScreen> {
             onPressed: _reload,
             icon: Icon(Icons.refresh, color: fg),
           ),
+          IconButton(
+            tooltip: 'Import & sync device contacts',
+            onPressed:
+                _importingDeviceContacts ? null : _importAndSyncFromDevice,
+            icon: Icon(Icons.download_for_offline_outlined, color: fg),
+          ),
+          IconButton(
+            tooltip: _unreadOnly
+                ? 'Show all contacts'
+                : 'Show contacts with active notifications',
+            onPressed: _toggleUnreadOnly,
+            icon: Icon(
+              _unreadOnly
+                  ? Icons.notifications_active
+                  : Icons.notifications_none,
+              color: fg,
+            ),
+          ),
         ],
       ),
       child: FutureBuilder<List<Contact>>(
@@ -302,14 +503,17 @@ class _ContactsScreenState extends State<ContactsScreen> {
         builder: (context, snap) {
           final items = _filter(snap.data ?? const <Contact>[]);
 
-          if (snap.connectionState == ConnectionState.waiting && items.isEmpty) {
+          if (snap.connectionState == ConnectionState.waiting &&
+              items.isEmpty) {
             return const Center(child: CircularProgressIndicator());
           }
 
           if (items.isEmpty) {
             return Center(
               child: Text(
-                'No contacts yet.',
+                _unreadOnly
+                    ? 'No contacts with active notifications.'
+                    : 'No contacts yet.',
                 style: TextStyle(color: muted),
               ),
             );
@@ -321,24 +525,39 @@ class _ContactsScreenState extends State<ContactsScreen> {
               children: [
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    decoration: BoxDecoration(
-                      color: cardBg,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: border),
-                    ),
-                    child: TextField(
-                      controller: _searchCtrl,
-                      onChanged: _onSearchChanged,
-                      style: TextStyle(color: fg),
-                      decoration: InputDecoration(
-                        hintText: 'Search contacts…',
-                        hintStyle: TextStyle(color: muted),
-                        border: InputBorder.none,
-                        prefixIcon: Icon(Icons.search, color: muted),
+                  child: Column(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: cardBg,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: border),
+                        ),
+                        child: TextField(
+                          controller: _searchCtrl,
+                          onChanged: _onSearchChanged,
+                          style: TextStyle(color: fg),
+                          decoration: InputDecoration(
+                            hintText: 'Search contacts…',
+                            hintStyle: TextStyle(color: muted),
+                            border: InputBorder.none,
+                            prefixIcon: Icon(Icons.search, color: muted),
+                          ),
+                        ),
                       ),
-                    ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          FilterChip(
+                            label: const Text('Active notifications'),
+                            selected: _unreadOnly,
+                            onSelected: (_) => _toggleUnreadOnly(),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
                 Expanded(
@@ -353,8 +572,9 @@ class _ContactsScreenState extends State<ContactsScreen> {
                       final c = items[index];
                       final unread = _unreadByContact[c.id] ?? 0;
 
-                      final title =
-                          c.coverName.trim().isEmpty ? '(no name)' : c.coverName.trim();
+                      final title = c.coverName.trim().isEmpty
+                          ? '(no name)'
+                          : c.coverName.trim();
                       final avatar = _contactAvatar(c);
                       final leadingText = (c.coverEmoji != null &&
                               c.coverEmoji!.trim().isNotEmpty)
@@ -377,8 +597,8 @@ class _ContactsScreenState extends State<ContactsScreen> {
                             children: [
                               CircleAvatar(
                                 radius: 18,
-                                backgroundColor:
-                                    scheme.primary.withAlpha((0.12 * 255).round()),
+                                backgroundColor: scheme.primary
+                                    .withAlpha((0.12 * 255).round()),
                                 backgroundImage: avatar,
                                 child: avatar == null
                                     ? Text(
@@ -403,28 +623,48 @@ class _ContactsScreenState extends State<ContactsScreen> {
                                     const SizedBox(height: 3),
                                     Text(
                                       c.phone ?? '',
-                                      style: TextStyle(color: muted, fontSize: 13),
+                                      style:
+                                          TextStyle(color: muted, fontSize: 13),
                                     ),
                                   ],
                                 ),
                               ),
                               const SizedBox(width: 10),
-                              if (unread > 0)
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                      horizontal: 8, vertical: 4),
-                                  decoration: BoxDecoration(
-                                    color: scheme.primary
-                                        .withAlpha((0.12 * 255).round()),
-                                    borderRadius: BorderRadius.circular(999),
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (unread > 0)
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 8, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: scheme.primary
+                                            .withAlpha((0.12 * 255).round()),
+                                        borderRadius:
+                                            BorderRadius.circular(999),
+                                      ),
+                                      child: Text(
+                                        '$unread',
+                                        style:
+                                            TextStyle(color: fg, fontSize: 12),
+                                      ),
+                                    ),
+                                  IconButton(
+                                    tooltip: c.favorite
+                                        ? 'Remove from top of inbox'
+                                        : 'Pin to top of inbox',
+                                    onPressed: () => _toggleFavorite(c),
+                                    icon: Icon(
+                                      c.favorite
+                                          ? Icons.star_rounded
+                                          : Icons.star_border_rounded,
+                                      color:
+                                          c.favorite ? scheme.primary : muted,
+                                      size: 20,
+                                    ),
                                   ),
-                                  child: Text(
-                                    '$unread',
-                                    style: TextStyle(color: fg, fontSize: 12),
-                                  ),
-                                )
-                              else
-                                Icon(Icons.edit, color: muted, size: 18),
+                                ],
+                              ),
                             ],
                           ),
                         ),
@@ -517,31 +757,50 @@ class _EditContactDialogState extends State<_EditContactDialog> {
   }
 
   Contact _buildUpdated() {
-    final first = _firstNameCtrl.text.trim();
-    final last = _lastNameCtrl.text.trim();
+    final first = _toNameCase(_firstNameCtrl.text);
+    final last = _toNameCase(_lastNameCtrl.text);
     var cover = _coverNameCtrl.text.trim();
     if (cover.isEmpty && (first.isNotEmpty || last.isNotEmpty)) {
       cover = [first, last].where((s) => s.isNotEmpty).join(' ');
     }
+    cover = _toNameCase(cover);
 
     return widget.contact.copyWith(
       coverName: cover,
-      coverEmoji:
-          _coverEmojiCtrl.text.trim().isEmpty ? null : _coverEmojiCtrl.text.trim(),
+      coverEmoji: _coverEmojiCtrl.text.trim().isEmpty
+          ? null
+          : _coverEmojiCtrl.text.trim(),
       firstName: first.isEmpty ? null : first,
       lastName: last.isEmpty ? null : last,
       mode: _mode,
       category: _category,
       coverStyleOverride: _coverStyleOverride,
       favorite: _favorite,
-      realName: _realNameCtrl.text.trim().isEmpty ? null : _realNameCtrl.text.trim(),
-      realEmoji:
-          _realEmojiCtrl.text.trim().isEmpty ? null : _realEmojiCtrl.text.trim(),
+      realName: _realNameCtrl.text.trim().isEmpty
+          ? null
+          : _toNameCase(_realNameCtrl.text),
+      realEmoji: _realEmojiCtrl.text.trim().isEmpty
+          ? null
+          : _realEmojiCtrl.text.trim(),
       phone: _phoneCtrl.text.trim().isEmpty ? null : _phoneCtrl.text.trim(),
       email: _emailCtrl.text.trim().isEmpty ? null : _emailCtrl.text.trim(),
-      address: _addressCtrl.text.trim().isEmpty ? null : _addressCtrl.text.trim(),
+      address:
+          _addressCtrl.text.trim().isEmpty ? null : _addressCtrl.text.trim(),
       photoB64: _photoB64,
     );
+  }
+
+  String _toNameCase(String raw) {
+    final clean = raw.trim();
+    if (clean.isEmpty) return '';
+    return clean
+        .split(RegExp(r'\s+'))
+        .where((part) => part.isNotEmpty)
+        .map((part) {
+      final lower = part.toLowerCase();
+      if (lower.length == 1) return lower.toUpperCase();
+      return '${lower[0].toUpperCase()}${lower.substring(1)}';
+    }).join(' ');
   }
 
   Future<void> _save() async {
@@ -738,13 +997,14 @@ class _EditContactDialogState extends State<_EditContactDialog> {
                     : (v) => setState(() {
                           _coverStyleOverride = v ?? CoverStyleOverride.auto;
                         }),
-                decoration:
-                    const InputDecoration(labelText: 'Cover style (decoy tone)'),
+                decoration: const InputDecoration(
+                    labelText: 'Cover style (decoy tone)'),
               ),
               const SizedBox(height: 10),
               SwitchListTile(
                 value: _favorite,
-                onChanged: _saving ? null : (v) => setState(() => _favorite = v),
+                onChanged:
+                    _saving ? null : (v) => setState(() => _favorite = v),
                 title: const Text('Favorite contact'),
                 subtitle: const Text('Show at top of inbox.'),
                 contentPadding: EdgeInsets.zero,
@@ -754,8 +1014,10 @@ class _EditContactDialogState extends State<_EditContactDialog> {
                 children: [
                   CircleAvatar(
                     radius: 22,
-                    backgroundColor:
-                        Theme.of(context).colorScheme.primary.withAlpha((0.12 * 255).round()),
+                    backgroundColor: Theme.of(context)
+                        .colorScheme
+                        .primary
+                        .withAlpha((0.12 * 255).round()),
                     backgroundImage: _photoProvider(),
                     child: _photoProvider() == null
                         ? const Icon(Icons.person_outline)
@@ -764,7 +1026,9 @@ class _EditContactDialogState extends State<_EditContactDialog> {
                   const SizedBox(width: 12),
                   Expanded(
                     child: Text(
-                      _photoB64 == null ? 'No profile photo' : 'Profile photo set',
+                      _photoB64 == null
+                          ? 'No profile photo'
+                          : 'Profile photo set',
                     ),
                   ),
                   TextButton(

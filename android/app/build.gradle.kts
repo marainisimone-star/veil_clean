@@ -34,12 +34,26 @@ android {
             // TODO: Add your own signing config for the release build.
             // Signing with the debug keys for now, so `flutter run --release` works.
             signingConfig = signingConfigs.getByName("debug")
+            isMinifyEnabled = false
+            isShrinkResources = false
+        }
+        getByName("profile") {
+            initWith(getByName("release"))
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release", "debug")
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 }
 
 flutter {
     source = "../.."
+}
+
+configurations.all {
+    // Avoid duplicate RTSP classes between Media3 and Jitsi's bundled react-native-video.
+    exclude(group = "androidx.media3", module = "media3-exoplayer-rtsp")
 }
 
 dependencies {

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:window_manager/window_manager.dart';
 
 import 'data/local_storage.dart';
@@ -38,6 +39,7 @@ class VeilCleanApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'Veil',
+      scrollBehavior: const _VeilScrollBehavior(),
       theme: ThemeData(
         useMaterial3: true,
         colorScheme: scheme,
@@ -52,4 +54,18 @@ class VeilCleanApp extends StatelessWidget {
       initialRoute: '/',
     );
   }
+}
+
+class _VeilScrollBehavior extends MaterialScrollBehavior {
+  const _VeilScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.invertedStylus,
+        PointerDeviceKind.unknown,
+      };
 }

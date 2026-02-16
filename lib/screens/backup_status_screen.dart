@@ -1,5 +1,6 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/backup_preview.dart';
 import '../routes/app_routes.dart';
@@ -30,7 +31,8 @@ class _BackupStatusScreenState extends State<BackupStatusScreen> {
   Widget build(BuildContext context) {
     final fg = Colors.white;
     final muted = Colors.white70;
-    final user = FirebaseAuth.instance.currentUser;
+    final isWindows = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    final user = isWindows ? null : FirebaseAuth.instance.currentUser;
 
     return BackgroundScaffold(
       style: VeilBackgroundStyle.inbox,
