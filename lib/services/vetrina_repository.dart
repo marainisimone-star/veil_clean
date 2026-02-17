@@ -17,6 +17,7 @@ import '../data/local_storage.dart';
 import 'vetrina_repository_base.dart';
 import 'fact_check_service.dart';
 import 'social_feed_recommendation_service.dart';
+import '../generated/moderation_rules_override.g.dart';
 
 class VetrinaRepository implements VetrinaRepositoryBase {
   VetrinaRepository._();
@@ -224,6 +225,7 @@ class VetrinaRepository implements VetrinaRepositoryBase {
   Future<String> addMessage({
     required String vetrinaId,
     required String text,
+    bool allowNonsense = false,
   }) async {
     if (!_canUseFirebase()) {
       final clean = text.trim();
@@ -244,9 +246,10 @@ class VetrinaRepository implements VetrinaRepositoryBase {
           flags.contains('spam') ||
           flags.contains('harassment') ||
           flags.contains('threat') ||
-          flags.contains('toxic_language') ||
-          flags.contains('nonsense_text');
+          flags.contains('toxic_language');
+      final hasNonsense = flags.contains('nonsense_text');
       if (hasViolation) return 'warned';
+      if (hasNonsense && !allowNonsense) return 'warned_nonsense';
       final fact = await _factCheck.analyze(clean);
       final needsVerification = fact.needsReview;
       final w4 = _w4BoolMap(fact);
@@ -319,13 +322,13 @@ class VetrinaRepository implements VetrinaRepositoryBase {
           flags.contains('spam') ||
           flags.contains('harassment') ||
           flags.contains('threat') ||
-          flags.contains('toxic_language') ||
-          flags.contains('nonsense_text');
+          flags.contains('toxic_language');
+      final hasNonsense = flags.contains('nonsense_text');
       final fact = await _factCheck.analyze(clean);
       final needsVerification = fact.needsReview;
       final w4 = _w4BoolMap(fact);
 
-      if (hasViolation) {
+      if (hasViolation || (hasNonsense && !allowNonsense)) {
         warningsCount += 1;
         await pRef.set(
           {
@@ -337,7 +340,7 @@ class VetrinaRepository implements VetrinaRepositoryBase {
           SetOptions(merge: true),
         );
         // Educational moderation: reject non-compliant text without publishing it.
-        return 'warned';
+        return hasViolation ? 'warned' : 'warned_nonsense';
       }
 
       if (!pSnap.exists ||
@@ -389,6 +392,17 @@ class VetrinaRepository implements VetrinaRepositoryBase {
       AppLogger.w('Add vetrina message failed', error: e, stackTrace: st);
       return 'error';
     }
+  }
+
+  Future<String> addMessageAllowNonsense({
+    required String vetrinaId,
+    required String text,
+  }) {
+    return addMessage(
+      vetrinaId: vetrinaId,
+      text: text,
+      allowNonsense: true,
+    );
   }
 
   Future<bool> updateMessageText({
@@ -1498,6 +1512,7 @@ _MessageEval _evaluateMessage(String text, Map<String, dynamic> ruleOptions) {
   final source = '$lower $normalized';
   final compactSource = source.replaceAll(RegExp(r'[^a-z]'), '');
   final rawCompact = lower.replaceAll(RegExp(r'[\W_]+'), '');
+  final reportContext = _isLikelyReportContext(source);
   final flags = <String>[];
   var toxicityScore = 0;
 
@@ -1539,6 +1554,7 @@ _MessageEval _evaluateMessage(String text, Map<String, dynamic> ruleOptions) {
     'whore',
     'bimbo',
     'mongoloide',
+    ...moderationRulesInsultWords,
   ];
   final hasInsult = insultWords.any(
           (w) => source.contains(RegExp(r'\b' + RegExp.escape(w) + r'\b'))) ||
@@ -1703,6 +1719,43 @@ _MessageEval _evaluateMessage(String text, Map<String, dynamic> ruleOptions) {
     toxicityScore += 3;
   }
 
+  final slurWords = [
+    'nigger',
+    'nigga',
+    'faggot',
+    'fag',
+    'kike',
+    'chink',
+    'paki',
+    'wetback',
+    'spic',
+    'tranny',
+    'dyke',
+    'coon',
+    'negro di merda',
+    'frocio',
+    'zingaro di merda',
+    'terrone',
+    ...moderationRulesSlurWords,
+  ];
+  final hasSlur = slurWords.any((w) =>
+          source.contains(RegExp(r'\b' + RegExp.escape(w) + r'\b'))) ||
+      _containsCompactToxic(rawCompact, const [
+        'nigger',
+        'nigga',
+        'faggot',
+        'kike',
+        'chink',
+        'wetback',
+        'tranny',
+        'frocio',
+      ]);
+  if (hasSlur) {
+    if (!flags.contains('discrimination')) flags.add('discrimination');
+    if (!flags.contains('insult')) flags.add('insult');
+    toxicityScore += 3;
+  }
+
   final protectedGroupWords = [
     'italian',
     'italians',
@@ -1766,6 +1819,16 @@ _MessageEval _evaluateMessage(String text, Map<String, dynamic> ruleOptions) {
     toxicityScore += 3;
   }
 
+  final hateIntent = RegExp(
+    r'\b(hate|odio|schifo|disgust|deport|espellere|eliminate|eliminare|cacciare|ban)\b',
+  ).hasMatch(source);
+  if (hasProtectedTarget && hateIntent) {
+    if (!flags.contains('discrimination')) {
+      flags.add('discrimination');
+    }
+    toxicityScore += 2;
+  }
+
   if (ruleOptions['no_spam'] == true && text.trim().length < 3) {
     flags.add('spam');
     toxicityScore += 1;
@@ -1783,6 +1846,36 @@ _MessageEval _evaluateMessage(String text, Map<String, dynamic> ruleOptions) {
 
   if (toxicityScore >= 2 && !flags.contains('toxic_language')) {
     flags.add('toxic_language');
+  }
+
+  // In report/citation context, keep hard blocks (slur/nonsense) but reduce
+  // incidental moderation on descriptive text.
+  if (reportContext) {
+    final keepHard = <String>{
+      if (flags.contains('nonsense_text')) 'nonsense_text',
+      if (hasSlur) 'discrimination',
+      if (hasSlur) 'insult',
+      if (flags.contains('threat') && hasSlur) 'threat',
+    };
+    if (keepHard.isEmpty) {
+      flags.removeWhere((f) =>
+          f == 'insult' ||
+          f == 'harassment' ||
+          f == 'threat' ||
+          f == 'toxic_language');
+      toxicityScore = toxicityScore > 1 ? 1 : toxicityScore;
+    } else {
+      flags.removeWhere((f) =>
+          !keepHard.contains(f) &&
+          (f == 'insult' ||
+              f == 'harassment' ||
+              f == 'threat' ||
+              f == 'toxic_language' ||
+              f == 'discrimination'));
+      if (flags.contains('discrimination') || flags.contains('threat')) {
+        if (!flags.contains('toxic_language')) flags.add('toxic_language');
+      }
+    }
   }
 
   final score5w = _scoreFiveW(lower);
@@ -1872,6 +1965,39 @@ bool _hasViolentIntent(String source) {
 
   // semantic-lite triad: who + violent action + intent marker
   return hasTarget && hasAction && hasIntent;
+}
+
+bool _isLikelyReportContext(String source) {
+  final markers = [
+    'according to',
+    'secondo',
+    'reported',
+    'riporta',
+    'news',
+    'article',
+    'articolo',
+    'source:',
+    'fonte:',
+    'opinion',
+    'i think',
+    'credo che',
+    'he said',
+    'she said',
+    'ha detto',
+    'ha dichiarato',
+    'claims that',
+    'sostiene che',
+    'i heard',
+    'ho sentito',
+    'link',
+    'http://',
+    'https://',
+    ...moderationRulesReportContextMarkers,
+  ];
+  for (final m in markers) {
+    if (source.contains(m)) return true;
+  }
+  return false;
 }
 
 bool _looksNonsenseText(String text) {

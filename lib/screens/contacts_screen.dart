@@ -33,6 +33,9 @@ class _ContactsScreenState extends State<ContactsScreen> {
   Map<String, int> _unreadByContact = const {};
   bool _unreadOnly = false;
   bool _importingDeviceContacts = false;
+  bool _ownerAccessInProgress = false;
+  bool _editDialogOpen = false;
+  DateTime? _ownerAccessValidUntil;
   final _searchCtrl = TextEditingController();
   Timer? _searchDebounce;
 
@@ -41,6 +44,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
     super.initState();
     _future = _repo.getAll();
     _loadUnreadCounts();
+    unawaited(BiometricAuthService.warmUp());
   }
 
   @override
@@ -232,12 +236,21 @@ class _ContactsScreenState extends State<ContactsScreen> {
       return false;
     }
 
+    if (_ownerAccessValidUntil != null &&
+        DateTime.now().isBefore(_ownerAccessValidUntil!)) {
+      return true;
+    }
+
     final hasBio = await BiometricAuthService.canPromptDeviceAuth();
     if (!mounted) return false;
     if (hasBio) {
       final okBio = await OwnerAuthFlow.ensureOwnerSessionUnlocked(context);
       if (!mounted) return false;
-      if (okBio) return true;
+      if (okBio) {
+        _ownerAccessValidUntil =
+            DateTime.now().add(const Duration(minutes: 2));
+        return true;
+      }
       // Fallback to PIN when biometrics are available but fail/cancel.
       return _unlockWithPinFallback();
     }
@@ -277,6 +290,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
     }
 
     SecureGate.unlockSession();
+    _ownerAccessValidUntil = DateTime.now().add(const Duration(minutes: 2));
     return true;
   }
 
@@ -316,11 +330,15 @@ class _ContactsScreenState extends State<ContactsScreen> {
   }
 
   Future<void> _openEditDialog(Contact c) async {
+    if (_ownerAccessInProgress || _editDialogOpen) return;
+    _ownerAccessInProgress = true;
     final okAuth = await _requireOwnerAccess();
+    _ownerAccessInProgress = false;
     if (!mounted) return;
     if (!okAuth) {
       return;
     }
+    _editDialogOpen = true;
     final changed = await showDialog<bool>(
       context: context,
       barrierDismissible: true,
@@ -345,6 +363,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
         },
       ),
     );
+    _editDialogOpen = false;
 
     if (changed == true) {
       await _reload();

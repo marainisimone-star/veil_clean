@@ -29,6 +29,11 @@ class LocalStorage {
       _cache.clear();
       final keys = _prefs!.getKeys();
       for (final k in keys) {
+        if (_shouldSkipWarmCache(k)) {
+          // Large payload keys (e.g. legacy attachment packs) are loaded lazily
+          // to avoid memory spikes and startup instability on mobile.
+          continue;
+        }
         final v = _prefs!.getString(k);
         if (v != null) {
           _cache[k] = v;
@@ -63,10 +68,24 @@ class LocalStorage {
   }
 
   static String? getString(String key) {
-    return _cache[key];
+    final cached = _cache[key];
+    if (cached != null) return cached;
+    if (_useSharedPrefs && _prefs != null) {
+      final lazy = _prefs!.getString(key);
+      if (lazy != null && !_shouldSkipWarmCache(key)) {
+        _cache[key] = lazy;
+      }
+      return lazy;
+    }
+    return null;
   }
 
   static Future<void> setString(String key, String value) async {
+    if (_useSharedPrefs && _prefs != null) {
+      _cache[key] = value;
+      await _prefs!.setString(key, value);
+      return;
+    }
     _cache[key] = value;
     await _flush();
   }
@@ -75,6 +94,7 @@ class LocalStorage {
     _cache.remove(key);
     if (_useSharedPrefs && _prefs != null) {
       await _prefs!.remove(key);
+      return;
     }
     await _flush();
   }
@@ -101,11 +121,7 @@ class LocalStorage {
 
   static Future<void> _flush() async {
     if (_useSharedPrefs) {
-      if (_prefs == null) return;
-      final entries = List<MapEntry<String, String>>.from(_cache.entries);
-      for (final entry in entries) {
-        await _prefs!.setString(entry.key, entry.value);
-      }
+      // SharedPreferences persistence is handled directly in setString/remove.
       return;
     }
 
@@ -123,5 +139,9 @@ class LocalStorage {
   static bool get _useSharedPrefs {
     if (kIsWeb) return true;
     return !(Platform.isWindows || Platform.isLinux || Platform.isMacOS);
+  }
+
+  static bool _shouldSkipWarmCache(String key) {
+    return key.startsWith('att_pack_');
   }
 }

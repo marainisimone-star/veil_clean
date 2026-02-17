@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:open_filex/open_filex.dart';
+import 'package:path_provider/path_provider.dart';
 
 import '../crypto/crypto_service.dart';
 import '../data/local_storage.dart';
@@ -81,7 +82,11 @@ class AttachmentStore {
       final attId = _newId();
 
       final raw = jsonEncode(pack.toMap());
-      await LocalStorage.setString(_key(conversationId, attId), raw);
+      final packPath = await _packFilePath(conversationId, attId);
+      final packFile = File(packPath);
+      await packFile.parent.create(recursive: true);
+      await packFile.writeAsString(raw, flush: true);
+      await LocalStorage.setString(_key(conversationId, attId), 'file:$packPath');
 
       return AttachmentRef(
         id: attId,
@@ -152,9 +157,12 @@ class AttachmentStore {
 
       final attId = _newId();
 
-      // Save pack JSON
       final raw = jsonEncode(pack.toMap());
-      await LocalStorage.setString(_key(conversationId, attId), raw);
+      final packPath = await _packFilePath(conversationId, attId);
+      final packFile = File(packPath);
+      await packFile.parent.create(recursive: true);
+      await packFile.writeAsString(raw, flush: true);
+      await LocalStorage.setString(_key(conversationId, attId), 'file:$packPath');
 
       return AttachmentRef(
         id: attId,
@@ -174,9 +182,30 @@ class AttachmentStore {
   }) async {
     try {
       final raw = LocalStorage.getString(_key(conversationId, ref.id));
-      if (raw == null || raw.trim().isEmpty) return null;
+      String? packJson;
+      if (raw != null && raw.trim().isNotEmpty && raw.startsWith('file:')) {
+        final p = raw.substring('file:'.length).trim();
+        if (p.isNotEmpty) {
+          final f = File(p);
+          if (await f.exists()) {
+            packJson = await f.readAsString();
+          }
+        }
+      }
+      if (packJson == null) {
+        final fallbackPath = await _packFilePath(conversationId, ref.id);
+        final ff = File(fallbackPath);
+        if (await ff.exists()) {
+          packJson = await ff.readAsString();
+        }
+      }
+      // Legacy fallback: packed JSON directly in LocalStorage.
+      if (packJson == null && raw != null && raw.trim().isNotEmpty) {
+        packJson = raw;
+      }
+      if (packJson == null || packJson.trim().isEmpty) return null;
 
-      final decoded = jsonDecode(raw);
+      final decoded = jsonDecode(packJson);
       if (decoded is! Map) return null;
 
       final pack = CipherPack.fromMap(decoded.cast<String, dynamic>());
@@ -246,8 +275,45 @@ class AttachmentStore {
     required String attachmentId,
   }) async {
     try {
+      final raw = LocalStorage.getString(_key(conversationId, attachmentId));
       await LocalStorage.remove(_key(conversationId, attachmentId));
+      if (raw != null && raw.startsWith('file:')) {
+        final p = raw.substring('file:'.length).trim();
+        if (p.isNotEmpty) {
+          final f = File(p);
+          if (await f.exists()) {
+            await f.delete();
+          }
+        }
+      }
+      final fallbackPath = await _packFilePath(conversationId, attachmentId);
+      final ff = File(fallbackPath);
+      if (await ff.exists()) {
+        await ff.delete();
+      }
     } catch (_) {}
+  }
+
+  static Future<String> _packFilePath(
+    String conversationId,
+    String attachmentId,
+  ) async {
+    final safeConversation = _safeSegment(conversationId);
+    final safeAttachment = _safeSegment(attachmentId);
+    Directory root;
+    try {
+      root = await getApplicationSupportDirectory();
+    } catch (_) {
+      root = Directory.systemTemp;
+    }
+    final dirPath =
+        '${root.path}${Platform.pathSeparator}veil_attachment_packs${Platform.pathSeparator}$safeConversation';
+    return '$dirPath${Platform.pathSeparator}$safeAttachment.json';
+  }
+
+  static String _safeSegment(String input) {
+    final out = input.trim().replaceAll(RegExp(r'[^a-zA-Z0-9._-]'), '_');
+    return out.isEmpty ? 'x' : out;
   }
 
   // ----------------- Temp wipe helpers -----------------

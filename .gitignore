@@ -33,6 +33,9 @@ migrate_working_dir/
 /build/
 /coverage/
 /backups/
+/dev_artifacts/
+/.social_feed_lab/
+*.socialfeed.db
 
 # Symbolication related
 app.*.symbols

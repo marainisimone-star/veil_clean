@@ -1,0 +1,4 @@
+text,who,what,when,where,cause_status
+"Who: John Doe. What: announced the report. When: 2024. Where: Rome. Source: https://example.gov",true,true,true,true,unproven
+"He died because the regime wanted him silent.",true,true,false,false,unproven
+"According to OPCW forensic report, poisoning is plausible due to state agents.",false,true,false,false,plausible

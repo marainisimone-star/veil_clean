@@ -72,6 +72,7 @@ class _ThreadScreenState extends State<ThreadScreen>
 
   DateTime? _threadUnlockedUntil;
   final Map<String, String> _realCacheByMsgId = {}; // msgId -> real text
+  final Map<String, DateTime> _realRetryAfterByMsgId = <String, DateTime>{};
   bool _signalUnlockTriggered = false;
 
   int? _messageTtlMinutes;
@@ -107,6 +108,7 @@ class _ThreadScreenState extends State<ThreadScreen>
   final Map<String, _FailedOutgoing> _failedOutgoingByMsgId =
       <String, _FailedOutgoing>{};
   bool _networkLikelyOffline = false;
+  bool _dialInProgress = false;
   Timer? _networkProbeTimer;
   bool _autoRetryInFlight = false;
   DateTime? _lastAutoRetryAt;
@@ -523,7 +525,7 @@ class _ThreadScreenState extends State<ThreadScreen>
               children: [
                 ListTile(
                   leading: const Icon(Icons.photo_outlined),
-                  title: const Text('Photo'),
+                  title: const Text('Camera'),
                   onTap: () => Navigator.pop(ctx, _AttachAction.photo),
                 ),
                 ListTile(
@@ -706,9 +708,9 @@ class _ThreadScreenState extends State<ThreadScreen>
     try {
       final xf = await _imagePicker.pickImage(
         source: ImageSource.gallery,
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 85,
+        maxWidth: 1280,
+        maxHeight: 1280,
+        imageQuality: 72,
         requestFullMetadata: false,
       );
       if (xf == null) return;
@@ -745,9 +747,9 @@ class _ThreadScreenState extends State<ThreadScreen>
       final xf = await _imagePicker.pickImage(
         source: ImageSource.camera,
         preferredCameraDevice: CameraDevice.rear,
-        maxWidth: 1920,
-        maxHeight: 1920,
-        imageQuality: 85,
+        maxWidth: 1280,
+        maxHeight: 1280,
+        imageQuality: 72,
         requestFullMetadata: false,
       );
       if (xf == null) return;
@@ -1282,7 +1284,9 @@ class _ThreadScreenState extends State<ThreadScreen>
             attachmentRef: att,
             coverOverride: coverOverride,
           )
-          .timeout(const Duration(seconds: 12));
+          .timeout(att != null
+              ? const Duration(seconds: 45)
+              : const Duration(seconds: 12));
       _failedOutgoingByMsgId.remove(optimisticId);
       if (_networkLikelyOffline && mounted) {
         setState(() => _networkLikelyOffline = false);
@@ -1462,20 +1466,33 @@ class _ThreadScreenState extends State<ThreadScreen>
   }
 
   Future<bool> _prefetchRealForMessage(Message m, {bool notify = false}) async {
+    if (m.mode != MessageContentMode.dual) return false;
     if (_realCacheByMsgId.containsKey(m.id)) return false;
+    final nextTryAt = _realRetryAfterByMsgId[m.id];
+    if (nextTryAt != null && DateTime.now().isBefore(nextTryAt)) {
+      return false;
+    }
 
     try {
       final clear = await _repo
           .revealRealText(m)
-          .timeout(const Duration(milliseconds: 900), onTimeout: () => null);
+          .timeout(const Duration(milliseconds: 2400), onTimeout: () => null);
       final out = (clear ?? '').trim();
-      if (out.isEmpty) return false;
+      if (out.isEmpty) {
+        _realRetryAfterByMsgId[m.id] =
+            DateTime.now().add(const Duration(seconds: 2));
+        return false;
+      }
       _realCacheByMsgId[m.id] = out;
+      _realRetryAfterByMsgId.remove(m.id);
       if (notify && mounted) {
         setState(() {});
       }
       return true;
-    } catch (_) {}
+    } catch (_) {
+      _realRetryAfterByMsgId[m.id] =
+          DateTime.now().add(const Duration(seconds: 2));
+    }
     return false;
   }
 
@@ -1483,8 +1500,8 @@ class _ThreadScreenState extends State<ThreadScreen>
     final snapshot = List<Message>.from(_messages);
     if (snapshot.isEmpty) return;
 
-    // Prioritize recent bubbles and decrypt them in parallel for faster reveal.
-    final hotCount = snapshot.length < 12 ? snapshot.length : 12;
+    // Prioritize only the most recent bubbles to keep unlock instant and fluid.
+    final hotCount = snapshot.length < 8 ? snapshot.length : 8;
     final start = snapshot.length - hotCount;
     final hot = snapshot.sublist(start);
     await Future.wait(
@@ -1493,20 +1510,14 @@ class _ThreadScreenState extends State<ThreadScreen>
     if (notify && mounted) {
       setState(() {});
     }
-
-    // Continue older messages in background without blocking UI transition.
-    final cold = snapshot.sublist(0, start);
-    unawaited(() async {
-      for (final m in cold) {
-        await _prefetchRealForMessage(m, notify: false);
-      }
-      if (notify && mounted) {
-        setState(() {});
-      }
-    }());
   }
 
   Future<void> _startCall({required bool video}) async {
+    if (!video) {
+      await _showPhoneCallEntry();
+      return;
+    }
+
     final room = 'veil_${widget.conversation.id}';
     final displayName =
         (_ownerName ?? '').trim().isEmpty ? 'Veil User' : _ownerName!.trim();
@@ -1544,6 +1555,157 @@ class _ThreadScreenState extends State<ThreadScreen>
     }
   }
 
+  Future<void> _showPhoneCallEntry() async {
+    final action = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Phone call'),
+        content: const Text('Choose how to start the call.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'pad'),
+            child: const Text('Dial pad'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, 'veil'),
+            child: const Text('Veil contact'),
+          ),
+        ],
+      ),
+    );
+    if (action == 'pad') {
+      final number = await _askPhoneNumberOnly();
+      if (number == null) return;
+      await _openPhoneNumber(number);
+      return;
+    }
+    if (action == 'veil') {
+      await _showPhoneDialDialog();
+    }
+  }
+
+  Future<String?> _askPhoneNumberOnly() async {
+    final ctrl = TextEditingController();
+    final value = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Dial number'),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: TextInputType.phone,
+          decoration: const InputDecoration(hintText: '+1 555 123 4567'),
+          onSubmitted: (_) => Navigator.pop(ctx, ctrl.text.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Call'),
+          ),
+        ],
+      ),
+    );
+    ctrl.dispose();
+    return value;
+  }
+
+  Future<void> _showPhoneDialDialog() async {
+    final allContacts = await _contactsRepo.getAll();
+    if (!mounted) return;
+    final withPhone = allContacts
+        .where((c) => (c.phone ?? '').trim().isNotEmpty)
+        .toList(growable: false);
+    final currentPhone = (_threadContact?.phone ?? '').trim();
+    final ctrl = TextEditingController(text: currentPhone);
+
+    final picked = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Phone call'),
+        content: SizedBox(
+          width: 520,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TextField(
+                controller: ctrl,
+                keyboardType: TextInputType.phone,
+                decoration: const InputDecoration(
+                  labelText: 'Phone number',
+                  hintText: '+1 555 123 4567',
+                ),
+              ),
+              const SizedBox(height: 10),
+              if (withPhone.isNotEmpty)
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 180),
+                  child: SingleChildScrollView(
+                    child: Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: withPhone.map((c) {
+                        final n = c.coverName.trim().isEmpty
+                            ? ((c.realName ?? 'Contact').trim().isEmpty
+                                ? 'Contact'
+                                : c.realName!.trim())
+                            : c.coverName;
+                        return ActionChip(
+                          label: Text(n),
+                          onPressed: () {
+                            ctrl.text = (c.phone ?? '').trim();
+                          },
+                        );
+                      }).toList(growable: false),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ''),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Call'),
+          ),
+        ],
+      ),
+    );
+
+    final phone = (picked ?? '').trim();
+    if (phone.isEmpty) return;
+    await _openPhoneNumber(phone);
+  }
+
+  Future<void> _openPhoneNumber(String phone) async {
+    if (_dialInProgress) return;
+    _dialInProgress = true;
+    try {
+      final clean = phone.replaceAll(RegExp(r'[^0-9+]'), '');
+      final uri = clean.isEmpty ? 'tel:' : 'tel:$clean';
+      final ok = await ExternalLinkService.openUrl(uri);
+      if (!mounted) return;
+      if (!ok) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open phone app.')),
+        );
+      }
+    } finally {
+      _dialInProgress = false;
+    }
+  }
+
   Future<void> _unlockWholeThread(
       {Duration ttl = const Duration(minutes: 5)}) async {
     SecureGate.unlockSession();
@@ -1571,6 +1733,7 @@ class _ThreadScreenState extends State<ThreadScreen>
     _threadUnlockedUntil = null;
     _signalUnlockTriggered = false;
     _realCacheByMsgId.clear();
+    _realRetryAfterByMsgId.clear();
     _failedOutgoingByMsgId.clear();
 
     if (mounted) {
@@ -1641,8 +1804,14 @@ class _ThreadScreenState extends State<ThreadScreen>
   }
 
   void _onBubbleTap(String msgId) {
-    // Legacy tap patterns disabled in favor of custom bubble signal.
-    return;
+    if (!_threadUnlocked || !_conversationCovert) return;
+    final m = _messages
+        .where((x) => x.id == msgId)
+        .cast<Message?>()
+        .firstWhere((x) => x != null, orElse: () => null);
+    if (m == null) return;
+    _realRetryAfterByMsgId.remove(m.id);
+    unawaited(_prefetchRealForMessage(m, notify: true));
   }
 
   void _onBubblePatternInput(Offset localPos, BuildContext ctx) {

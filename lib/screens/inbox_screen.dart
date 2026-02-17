@@ -189,10 +189,8 @@ class _InboxScreenState extends State<InboxScreen> {
   }
 
   Future<void> _quickPhoneAction() async {
-    final number = await _askPhoneNumber();
-    if (!mounted || number == null) return;
-    final phone = number.trim();
-    if (phone.isEmpty) return;
+    final phone = await _askPhoneNumber();
+    if (!mounted || phone == null || phone.trim().isEmpty) return;
     final ok = await ExternalLinkService.openUrl('tel:$phone');
     if (!mounted || ok) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -345,11 +343,47 @@ class _InboxScreenState extends State<InboxScreen> {
   }
 
   Future<String?> _askPhoneNumber() async {
+    final contacts = await _contactsRepo.getAll();
+    if (!mounted) return null;
+    final withPhone = contacts
+        .where((c) => (c.phone ?? '').trim().isNotEmpty)
+        .toList(growable: false);
+
+    final mode = await showDialog<String>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('Phone call'),
+        content: const Text('Choose how to start the call.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dctx, null),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dctx, 'manual'),
+            child: const Text('Dial number'),
+          ),
+          TextButton(
+            onPressed:
+                withPhone.isEmpty ? null : () => Navigator.pop(dctx, 'veil'),
+            child: const Text('Veil contact'),
+          ),
+        ],
+      ),
+    );
+    if (mode == null) return null;
+    if (mode == 'veil') {
+      return _pickPhoneFromVeilContacts(withPhone);
+    }
+    return _askPhoneNumberManual();
+  }
+
+  Future<String?> _askPhoneNumberManual() async {
     final ctrl = TextEditingController();
     final number = await showDialog<String>(
       context: context,
       builder: (dctx) => AlertDialog(
-        title: const Text('Call number'),
+        title: const Text('Dial number'),
         content: TextField(
           controller: ctrl,
           keyboardType: TextInputType.phone,
@@ -370,6 +404,42 @@ class _InboxScreenState extends State<InboxScreen> {
     );
     ctrl.dispose();
     return number;
+  }
+
+  Future<String?> _pickPhoneFromVeilContacts(List<Contact> withPhone) async {
+    return showDialog<String>(
+      context: context,
+      builder: (dctx) => AlertDialog(
+        title: const Text('Select Veil contact'),
+        content: SizedBox(
+          width: 520,
+          height: 360,
+          child: ListView.builder(
+            itemCount: withPhone.length,
+            itemBuilder: (_, i) {
+              final c = withPhone[i];
+              final name = c.coverName.trim().isEmpty
+                  ? ((c.realName ?? 'Contact').trim().isEmpty
+                      ? 'Contact'
+                      : c.realName!.trim())
+                  : c.coverName.trim();
+              final phone = (c.phone ?? '').trim();
+              return ListTile(
+                title: Text(name),
+                subtitle: Text(phone),
+                onTap: () => Navigator.pop(dctx, phone),
+              );
+            },
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dctx, null),
+            child: const Text('Cancel'),
+          ),
+        ],
+      ),
+    );
   }
 
   void _openHiddenPanel() {

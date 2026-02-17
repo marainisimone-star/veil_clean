@@ -1,0 +1,4 @@
+text,expected_lang,is_nonsense
+"Ciao, ci sentiamo domani per la riunione?",it,false
+"Hi, can we talk tomorrow about the meeting?",en,false
+"sodvnjqbpdfq",en,true

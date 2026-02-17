@@ -50,6 +50,7 @@ class _VetrinaDetailScreenState extends State<VetrinaDetailScreen> {
   late Stream<List<VetrinaMessage>> _messagesStream;
   final _msgCtrl = TextEditingController();
   bool _sending = false;
+  final Set<String> _locallyDeletedPostIds = <String>{};
   bool _previewBeforePost = true;
   bool _rulesExpanded = false;
   final ImagePicker _picker = ImagePicker();
@@ -181,6 +182,51 @@ class _VetrinaDetailScreenState extends State<VetrinaDetailScreen> {
           messenger?.showSnackBar(
             SnackBar(content: Text(blockedBody)),
           );
+        }
+        break;
+      case 'warned_nonsense':
+        final lang = _detectLangSimple(text);
+        final title = lang == 'it' ? 'Testo non comprensibile' : 'Nonsense text';
+        final body = lang == 'it'
+            ? 'Questo testo sembra non-sense. Vuoi pubblicarlo comunque?'
+            : 'This text looks like nonsense. Do you want to publish it anyway?';
+        final rewriteLabel = lang == 'it' ? 'Riformula' : 'Rewrite';
+        final publishLabel = lang == 'it' ? 'Pubblica comunque' : 'Publish anyway';
+        final proceed = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text(title),
+            content: Text(body),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text(rewriteLabel),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text(publishLabel),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (proceed == true && _repo is VetrinaRepository) {
+          setState(() => _sending = true);
+          final second = await (_repo as VetrinaRepository)
+              .addMessageAllowNonsense(
+                vetrinaId: widget.vetrinaId,
+                text: text,
+              )
+              .timeout(const Duration(seconds: 8), onTimeout: () => 'error');
+          if (!mounted) return;
+          setState(() => _sending = false);
+          if (second == 'ok') {
+            _msgCtrl.clear();
+          } else {
+            messenger?.showSnackBar(
+              const SnackBar(content: Text('Could not send message.')),
+            );
+          }
         }
         break;
       case 'restricted':
@@ -427,12 +473,15 @@ class _VetrinaDetailScreenState extends State<VetrinaDetailScreen> {
             stream: _postsStream,
             builder: (context, snap) {
               final items = snap.data ?? const <VetrinaPost>[];
-              if (items.isEmpty) {
+              final visibleItems = items
+                  .where((p) => !_locallyDeletedPostIds.contains(p.id))
+                  .toList(growable: false);
+              if (visibleItems.isEmpty) {
                 return Text('No content yet.',
                     style: TextStyle(color: muted, fontSize: 11));
               }
               return Column(
-                children: items.map((p) {
+                children: visibleItems.map((p) {
                   final label =
                       p.label.trim().isEmpty ? p.type : p.label.trim();
                   final localPath = _resolvePath(p.localPath ?? '');
@@ -1410,12 +1459,14 @@ class _VetrinaDetailScreenState extends State<VetrinaDetailScreen> {
     if (confirm != true || !mounted) return;
     final concrete = _repo;
     if (concrete is VetrinaRepository) {
+      setState(() => _locallyDeletedPostIds.add(post.id));
       final ok = await concrete.deletePost(
         vetrinaId: widget.vetrinaId,
         postId: post.id,
       );
       if (!mounted) return;
       if (!ok) {
+        setState(() => _locallyDeletedPostIds.remove(post.id));
         ScaffoldMessenger.maybeOf(context)?.showSnackBar(
           const SnackBar(content: Text('Could not delete this post.')),
         );
